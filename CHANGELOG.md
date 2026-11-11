@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.1.6 - 2026-11-11
+
+### Added
+- **Folder sizes.** Selecting a folder shows its total size and file count in the info bar
+  (`Size: 48.2 MB (1,234 files)`). It is summed in a background thread, shows "calculating…"
+  meanwhile, and is cancelled when the selection moves on. Symlinks are counted as themselves, never followed.
+
+### Fixed
+- **tmux: the side list could not drive the shell.** In a tmux pane, Enter on a folder (`cd`),
+  Backspace (`cd ..`), `Shift+Enter` paste and the program detection (vim, assistants...) never
+  worked, because the focused pane's foreground program was looked up with `tcgetpgrp()` on the
+  pane's tty, which Linux refuses for a terminal that is not ours. It is now read from `/proc/<pid>/stat`.
+- **Security: a folder name with control characters could run commands.** Enter on a folder typed
+  `cd -- '<name>'`; a name containing Ctrl-C and a newline ended the line early and ran the rest as a new
+  command. Such names are now typed in zsh's `$'...'` form with every control byte escaped.
+
+### Changed
+- **git no longer freezes the window.** The `git commit` / `git push` previews run git in a worker
+  thread. Lists are cached per kind (so `git commit && git push` no longer re-runs git on every
+  keystroke), an expired list is shown while it refreshes in the background, and a finished command
+  drops stale answers.
+- **The once-a-second folder check (while an assistant runs) reads the folder in a thread**, so a big or
+  slow (network) folder cannot stall the list.
+- **Typing in big folders is faster.** The list of file names the preview matches against is kept until
+  the folder changes, instead of being rebuilt on every keystroke.
+
 ## 0.1.5 - 2026-11-03
 
 ### Added

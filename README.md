@@ -4,7 +4,7 @@
 the folder you're in and highlights the files the command you're typing would affect, before you
 press Enter.
 
-> **Beta (0.1.5):** usable, but little tested outside the author's machine.
+> **Beta (0.1.6):** usable, but little tested outside the author's machine.
 
 ## Features
 
@@ -71,7 +71,7 @@ press Enter.
 - **Search by typing** – type in the list to filter with shell patterns (`*.png`, `{a,b}*`, `!*.o`).
   `Enter` keeps the filter, `Esc` clears it.
 - **Sorting** – name, size, modified, created or type; `Shift+↑/↓` changes the mode, `Ctrl+R` reverses.
-- **File info bar** – type detected from the file header (not the extension), size, created and
+- **File info bar** – type detected from the file header (not the extension), size (the total for a folder), created and
   last-accessed dates.
 - **Hamburger menu** (button, or `Tab` in the list) – themes and colors, cheat sheet, hidden files,
   sorting and info settings. See [Theming](#theming).

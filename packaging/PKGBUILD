@@ -1,7 +1,7 @@
 # Maintainer: ForceDev <62995666+ForceDeve@users.noreply.github.com>
 # Build on Arch: put fhi-$pkgver.tar.gz (from packaging/build-tarball.sh) next to this file, run makepkg -si
 pkgname=fhi
-pkgver=0.1.5
+pkgver=0.1.6
 pkgrel=1
 pkgdesc="Terminal with a file list that previews what your command will do"
 arch=('x86_64' 'aarch64')

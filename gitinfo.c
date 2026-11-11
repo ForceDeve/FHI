@@ -5,6 +5,7 @@
  */
 
 #include "gitinfo.h"
+#include <gio/gio.h>
 #include <string.h>
 
 /* Run `git -C cwd <args...>` and return its output (one name per line), or NULL on failure */
@@ -99,31 +100,119 @@ query(const char *cwd, FhiGitKind kind)
 	return out;
 }
 
-static struct {
-	char *cwd;
-	FhiGitKind kind;
+/* ---- the cache and the worker threads -------------------------------------- */
+
+/*
+ * git can take seconds in a big repository, so it never runs on the main loop. One cache
+ * slot per kind (`git commit && git push` asks for two kinds at once and they must not
+ * evict each other). Only the main thread touches the slots; a worker just gets its
+ * arguments and hands the finished list back through its GTask.
+ *
+ *   - fresh entry               -> returned at once
+ *   - older than the lifetime   -> returned at once (the highlights stay) AND refreshed
+ *   - missing                   -> NULL now, `ready` is called when the answer is in
+ */
+#define LIFETIME (5 * G_USEC_PER_SEC)
+#define KINDS 3
+
+typedef struct {
+	char *cwd;            /* folder the files belong to */
 	gint64 when;
 	GPtrArray *files;
-} cache;
+	char *pending_cwd;    /* folder of the query that is running, NULL if none */
+} Slot;
+
+static Slot slots[KINDS];
+static guint generation;   /* bumped by fhi_git_invalidate(): answers of older queries are dropped */
+
+typedef struct {
+	char *cwd;
+	FhiGitKind kind;
+	guint generation;
+	FhiGitReadyFunc ready;
+	gpointer user_data;
+} Job;
+
+static void
+job_free(gpointer data)
+{
+	Job *job = data;
+	g_free(job->cwd);
+	g_free(job);
+}
+
+static void
+job_thread(GTask *task, gpointer source, gpointer data, GCancellable *cancel)
+{
+	Job *job = data;
+	g_task_return_pointer(task, query(job->cwd, job->kind), (GDestroyNotify)g_ptr_array_unref);
+}
+
+static void
+job_done(GObject *source, GAsyncResult *res, gpointer unused)
+{
+	Job *job = g_task_get_task_data(G_TASK(res));
+	GPtrArray *files = g_task_propagate_pointer(G_TASK(res), NULL);
+	Slot *slot = &slots[job->kind];
+
+	/* still the query this slot waits for? (not invalidated, not replaced by another folder) */
+	if (files && job->generation == generation && g_strcmp0(slot->pending_cwd, job->cwd) == 0) {
+		g_clear_pointer(&slot->files, g_ptr_array_unref);
+		g_free(slot->cwd);
+		g_clear_pointer(&slot->pending_cwd, g_free);
+		slot->cwd = g_strdup(job->cwd);
+		slot->files = g_steal_pointer(&files);
+		slot->when = g_get_monotonic_time();   /* after the query: it may have been slow */
+	}
+	if (files) g_ptr_array_unref(files);
+	if (job->ready) job->ready(job->user_data);   /* the caller asks again and gets the cache (or a newer query) */
+}
+
+static void
+start_job(const char *cwd, FhiGitKind kind, FhiGitReadyFunc ready, gpointer user_data)
+{
+	Slot *slot = &slots[kind];
+	g_free(slot->pending_cwd);
+	slot->pending_cwd = g_strdup(cwd);
+
+	Job *job = g_new0(Job, 1);
+	job->cwd = g_strdup(cwd);
+	job->kind = kind;
+	job->generation = generation;
+	job->ready = ready;
+	job->user_data = user_data;
+	GTask *task = g_task_new(NULL, NULL, job_done, NULL);
+	g_task_set_task_data(task, job, job_free);
+	g_task_run_in_thread(task, job_thread);
+	g_object_unref(task);
+}
 
 void
 fhi_git_invalidate(void)
 {
-	g_clear_pointer(&cache.files, g_ptr_array_unref);
-	g_clear_pointer(&cache.cwd, g_free);
+	generation++;
+	for (int k = 0; k < KINDS; k++) {
+		g_clear_pointer(&slots[k].files, g_ptr_array_unref);
+		g_clear_pointer(&slots[k].cwd, g_free);
+		g_clear_pointer(&slots[k].pending_cwd, g_free);   /* its answer will be dropped */
+	}
 }
 
 GPtrArray *
-fhi_git_files(const char *cwd, FhiGitKind kind)
+fhi_git_files(const char *cwd, FhiGitKind kind, FhiGitReadyFunc ready, gpointer user_data)
 {
-	gint64 now = g_get_monotonic_time();
-	if (!cache.files || cache.kind != kind || g_strcmp0(cache.cwd, cwd) != 0 ||
-	    now - cache.when > 5 * G_USEC_PER_SEC) {
-		fhi_git_invalidate();
-		cache.cwd = g_strdup(cwd);
-		cache.kind = kind;
-		cache.files = query(cwd, kind);
-		cache.when = g_get_monotonic_time();   /* after the query: it may be slow */
+	Slot *slot = &slots[kind];
+	gboolean pending_here = g_strcmp0(slot->pending_cwd, cwd) == 0;
+
+	if (slot->files && g_strcmp0(slot->cwd, cwd) == 0) {
+		if (g_get_monotonic_time() - slot->when > LIFETIME && !pending_here)
+			start_job(cwd, kind, ready, user_data);   /* refresh quietly, keep showing the old list */
+		return g_ptr_array_ref(slot->files);
 	}
-	return g_ptr_array_ref(cache.files);
+
+	/* nothing usable (first use, or another folder) */
+	g_clear_pointer(&slot->files, g_ptr_array_unref);
+	g_clear_pointer(&slot->cwd, g_free);
+	if (!pending_here) start_job(cwd, kind, ready, user_data);
+	return NULL;
 }

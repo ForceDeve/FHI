@@ -7,6 +7,8 @@
 #include <gtk/gtk.h>
 #include <vte/vte.h>
 #include <string.h>
+#include <dirent.h>
+#include <sys/stat.h>
 #include <unistd.h> /* tcgetpgrp() */
 #include <stdio.h>
 #include <glib/gstdio.h>
@@ -71,9 +73,11 @@ typedef struct {
 	GHashTable *roles;               /* file name -> FhiRole, for the highlighting */
 	GHashTable *bound_rows;          /* the row widgets currently on screen */
 	char *last_buffer;               /* the last command line text we received */
+	GPtrArray *names_cache;          /* NULL-terminated names of the listed files; NULL = rebuild (see update_preview) */
 	char *ghost_key;                 /* names of the current ghosts, to spot changes */
 	guint preview_idle;              /* id of a scheduled update_preview(), 0 if none */
 	guint resync_timer;              /* id of a scheduled resync_directory(), 0 if none */
+	gboolean resync_busy, resync_again;   /* a thread is reading the folder / asked again meanwhile */
 
 	/* --- hamburger menu --- */
 	Settings cfg;
@@ -81,6 +85,10 @@ typedef struct {
 	GtkCssProvider *css;             /* rebuilt whenever a theme setting changes */
 	GtkFilter *hidden_filter;        /* hides dotfiles when cfg.show_hidden is off */
 	GtkWidget *info_label;           /* the file info bar under the list */
+	GCancellable *dirsize_cancel;    /* running folder size calculation, if any */
+	char *dirsize_path;              /* folder whose size dirsize_bytes holds (NULL = none) */
+	guint64 dirsize_bytes;
+	guint64 dirsize_files;
 	GtkWidget *menu_button;          /* toggle button in the title bar */
 	GtkWidget *menu_layer;           /* the menu panel + click-away area, over the window */
 	GtkWidget *menu_stack;
@@ -639,10 +647,12 @@ make_ghost(GFile *dir, const char *name)
 	return info;
 }
 
-/* Mark the files of `files` (takes the reference) with `role` in the preview result */
+/* Mark the files of `files` (takes the reference) with `role` in the preview result.
+ * NULL = git is still working on it: nothing to mark yet, on_git_ready() runs the preview again. */
 static void
 add_git_hits(GPtrArray *hits, GPtrArray *files, FhiRole role)
 {
+	if (files == NULL) return;
 	for (guint i = 0; i < files->len; i++) {
 		const char *name = files->pdata[i];
 		FhiHit *hit = NULL;
@@ -657,6 +667,16 @@ add_git_hits(GPtrArray *hits, GPtrArray *files, FhiRole role)
 		if (role > hit->role) hit->role = role;
 	}
 	g_ptr_array_unref(files);
+}
+
+static void update_preview(State *st, const char *buffer);
+
+/* The worker thread finished a git query (see gitinfo.c): redo the preview with its answer */
+static void
+on_git_ready(gpointer user_data)
+{
+	State *st = user_data;
+	update_preview(st, st->last_buffer ? st->last_buffer : "");
 }
 
 /*
@@ -677,25 +697,34 @@ update_preview(State *st, const char *buffer)
 	char *cwd = g_file_get_path(dir);
 	if (cwd == NULL) return;
 
-	/* names of the files currently listed, as a NULL-terminated array */
-	GPtrArray *names = g_ptr_array_new_with_free_func(g_free);
-	GListModel *model = G_LIST_MODEL(st->dir_list);
-	guint n = g_list_model_get_n_items(model);
-	for (guint i = 0; i < n; i++) {
-		GFileInfo *info = g_list_model_get_item(model, i);   /* new reference */
-		g_ptr_array_add(names, g_strdup(g_file_info_get_name(info)));
-		g_object_unref(info);
+	/*
+	 * Names of the files currently listed, as a NULL-terminated array. Walking the whole
+	 * list on every keystroke is what made typing slow in big folders, so the array is kept
+	 * until the folder's contents change (on_dir_items_changed drops it). It costs about
+	 * the length of the names plus 8 bytes each: ~1 MB for 20000 files.
+	 */
+	if (st->names_cache == NULL) {
+		GPtrArray *fresh = g_ptr_array_new_with_free_func(g_free);
+		GListModel *model = G_LIST_MODEL(st->dir_list);
+		guint n = g_list_model_get_n_items(model);
+		for (guint i = 0; i < n; i++) {
+			GFileInfo *info = g_list_model_get_item(model, i);   /* new reference */
+			g_ptr_array_add(fresh, g_strdup(g_file_info_get_name(info)));
+			g_object_unref(info);
+		}
+		g_ptr_array_add(fresh, NULL);
+		st->names_cache = fresh;
 	}
-	g_ptr_array_add(names, NULL);
+	GPtrArray *names = st->names_cache;
 
 	FhiGitAction git;
 	GPtrArray *hits = fhi_preview_parse_ex(copy, cwd, (const char *const *)names->pdata, &git);
 
 	/* `git commit` / `git push` do not name their files: ask git (see gitinfo.c) */
 	if (git.commit && !git.has_paths)
-		add_git_hits(hits, fhi_git_files(cwd, git.commit_all ? FHI_GIT_TRACKED : FHI_GIT_STAGED), FHI_ROLE_CREATE);
+		add_git_hits(hits, fhi_git_files(cwd, git.commit_all ? FHI_GIT_TRACKED : FHI_GIT_STAGED, on_git_ready, st), FHI_ROLE_CREATE);
 	if (git.push)
-		add_git_hits(hits, fhi_git_files(cwd, FHI_GIT_UNPUSHED), FHI_ROLE_DEST);
+		add_git_hits(hits, fhi_git_files(cwd, FHI_GIT_UNPUSHED, on_git_ready, st), FHI_ROLE_DEST);
 
 	g_hash_table_remove_all(st->roles);
 	GString *key = g_string_new(NULL);
@@ -725,8 +754,69 @@ update_preview(State *st, const char *buffer)
 
 	g_string_free(key, TRUE);
 	g_ptr_array_unref(hits);
-	g_ptr_array_unref(names);
 	g_free(cwd);
+}
+
+/* Worker: the names that are really in the folder (the task data is its path) */
+static void
+resync_read_thread(GTask *task, gpointer source, gpointer data, GCancellable *cancel)
+{
+	GDir *handle = g_dir_open(data, 0, NULL);   /* can block on a slow mount: that is why it is here */
+	if (handle == NULL) {
+		g_task_return_pointer(task, NULL, NULL);
+		return;
+	}
+	GPtrArray *names = g_ptr_array_new_with_free_func(g_free);
+	const char *name;
+	while ((name = g_dir_read_name(handle)) != NULL) g_ptr_array_add(names, g_strdup(name));
+	g_dir_close(handle);
+	g_task_return_pointer(task, names, (GDestroyNotify)g_ptr_array_unref);
+}
+
+static gboolean resync_directory(gpointer user_data);
+
+static void
+resync_read_done(GObject *source, GAsyncResult *res, gpointer user_data)
+{
+	State *st = user_data;
+	const char *read_path = g_task_get_task_data(G_TASK(res));
+	GPtrArray *names = g_task_propagate_pointer(G_TASK(res), NULL);
+	st->resync_busy = FALSE;
+
+	GFile *dir = gtk_directory_list_get_file(st->dir_list);   /* not ours */
+	char *now = dir ? g_file_get_path(dir) : NULL;
+	/* the list may have moved to another folder, or still be loading, while the thread read */
+	if (names && dir && g_strcmp0(now, read_path) == 0 && !gtk_directory_list_is_loading(st->dir_list)) {
+		GHashTable *on_disk = g_hash_table_new(g_str_hash, g_str_equal);   /* the names stay owned by `names` */
+		for (guint i = 0; i < names->len; i++) g_hash_table_add(on_disk, names->pdata[i]);
+
+		/* the same number of names, and every listed name exists on disk? */
+		GListModel *model = G_LIST_MODEL(st->dir_list);
+		guint n = g_list_model_get_n_items(model);
+		gboolean same = (n == g_hash_table_size(on_disk));
+		for (guint i = 0; same && i < n; i++) {
+			GFileInfo *info = g_list_model_get_item(model, i);   /* new reference */
+			same = g_hash_table_contains(on_disk, g_file_info_get_name(info));
+			g_object_unref(info);
+		}
+		g_hash_table_unref(on_disk);
+
+		if (!same) {
+			/* Reload. `dir` belongs to the list, which lets go of it on set_file(NULL),
+			 * so take our own reference first. */
+			g_object_ref(dir);
+			gtk_directory_list_set_file(st->dir_list, NULL);
+			gtk_directory_list_set_file(st->dir_list, dir);
+			g_object_unref(dir);
+		}
+	}
+	g_free(now);
+	if (names) g_ptr_array_unref(names);
+
+	if (st->resync_again) {   /* something asked while the thread was reading: look again */
+		st->resync_again = FALSE;
+		resync_directory(st);
+	}
 }
 
 /*
@@ -736,46 +826,29 @@ update_preview(State *st, const char *buffer)
  * that can miss changes (many files changed at once, for example). So after
  * every command we compare the names in the folder with the names in the list,
  * and if they differ we reload the list, which is the same thing that
- * happens when you change directory.
+ * happens when you change directory. Reading the folder happens in a thread
+ * (a big or slow folder must not freeze the window); the comparison is here.
  */
 static gboolean
 resync_directory(gpointer user_data)
 {
 	State *st = user_data;
 	st->resync_timer = 0;
+	if (st->resync_busy) {
+		st->resync_again = TRUE;
+		return G_SOURCE_REMOVE;
+	}
 
 	GFile *dir = gtk_directory_list_get_file(st->dir_list);   /* not ours */
 	if (dir == NULL || gtk_directory_list_is_loading(st->dir_list)) return G_SOURCE_REMOVE;
 	char *path = g_file_get_path(dir);
-	GDir *handle = path ? g_dir_open(path, 0, NULL) : NULL;
-	g_free(path);
-	if (handle == NULL) return G_SOURCE_REMOVE;
+	if (path == NULL) return G_SOURCE_REMOVE;
 
-	/* every name that is really in the folder (g_dir_read_name skips "." and "..") */
-	GHashTable *on_disk = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-	const char *name;
-	while ((name = g_dir_read_name(handle)) != NULL) g_hash_table_add(on_disk, g_strdup(name));
-	g_dir_close(handle);
-
-	/* the same number of names, and every listed name exists on disk? */
-	GListModel *model = G_LIST_MODEL(st->dir_list);
-	guint n = g_list_model_get_n_items(model);
-	gboolean same = (n == g_hash_table_size(on_disk));
-	for (guint i = 0; same && i < n; i++) {
-		GFileInfo *info = g_list_model_get_item(model, i);   /* new reference */
-		same = g_hash_table_contains(on_disk, g_file_info_get_name(info));
-		g_object_unref(info);
-	}
-	g_hash_table_unref(on_disk);
-
-	if (!same) {
-		/* Reload. `dir` belongs to the list, which lets go of it on set_file(NULL),
-		 * so take our own reference first. */
-		g_object_ref(dir);
-		gtk_directory_list_set_file(st->dir_list, NULL);
-		gtk_directory_list_set_file(st->dir_list, dir);
-		g_object_unref(dir);
-	}
+	st->resync_busy = TRUE;
+	GTask *task = g_task_new(NULL, NULL, resync_read_done, st);
+	g_task_set_task_data(task, path, g_free);
+	g_task_run_in_thread(task, resync_read_thread);
+	g_object_unref(task);
 	return G_SOURCE_REMOVE;
 }
 
@@ -837,6 +910,7 @@ static void
 on_dir_items_changed(GListModel *model, guint position, guint removed, guint added, gpointer user_data)
 {
 	State *st = user_data;
+	g_clear_pointer(&st->names_cache, g_ptr_array_unref);   /* the folder's contents changed */
 	if (st->preview_idle == 0) st->preview_idle = g_idle_add(preview_idle_cb, st);
 }
 
@@ -933,7 +1007,7 @@ foreground_pid(State *st)
 {
 	pid_t pid = vte_fg_pid(st);
 	if (pid > 0 && st->tmux_tty != NULL && pid == st->tmux_client) {
-		pid_t inner = fhi_tmux_tty_foreground(st->tmux_tty);
+		pid_t inner = fhi_tmux_pane_foreground(st->tmux_pane_pid);
 		if (inner > 0) return inner;
 	}
 	return pid;
@@ -1237,6 +1311,31 @@ peek_rescan(State *st)
 }
 
 /*
+ * `path` quoted for typing into zsh. Normally 'single quotes'. A name holding control
+ * characters (a Ctrl-C inside a folder name would abort the line and run whatever follows
+ * as a new command) is written in zsh's $'...' form with every control byte as \xNN, so
+ * only printable characters ever go through the pty.
+ */
+static char *
+shell_quote_typed(const char *path)
+{
+	gboolean control = FALSE;
+	for (const char *c = path; *c; c++)
+		if ((unsigned char)*c < 0x20 || *c == 0x7f) control = TRUE;
+	if (!control) return g_shell_quote(path);
+
+	GString *out = g_string_new("$'");
+	for (const char *c = path; *c; c++) {
+		unsigned char ch = (unsigned char)*c;
+		if (ch == '\\' || ch == '\'') g_string_append_c(out, '\\'), g_string_append_c(out, ch);
+		else if (ch < 0x20 || ch == 0x7f) g_string_append_printf(out, "\\x%02x", ch);
+		else g_string_append_c(out, ch);
+	}
+	g_string_append_c(out, '\'');
+	return g_string_free(out, FALSE);
+}
+
+/*
  * Run `line` (a command ending in \r) in the shell without destroying what the
  * user has typed: zsh/.zshrc binds ESC [ 7000 ~ to "push-line", which puts the
  * half-typed command aside and brings it back at the next prompt. Focus stays
@@ -1356,7 +1455,7 @@ on_row_activated(GtkListView *view, guint position, gpointer user_data)
 		if (g_file_query_file_type(file, G_FILE_QUERY_INFO_NONE, NULL) == G_FILE_TYPE_DIRECTORY) {
 			if (shell_is_foreground(st)) {
 				char *path = g_file_get_path(file);
-				char *quoted = g_shell_quote(path); /* 'my folder' is safe to type */
+				char *quoted = shell_quote_typed(path); /* safe to type, whatever the name holds */
 				/* "\r" is what the Enter key sends */
 				char *text = g_strdup_printf("cd -- %s\r", quoted);
 				run_in_shell(st, text);
@@ -2278,6 +2377,95 @@ format_time(GDateTime *dt)
 	return text;
 }
 
+static void update_info(State *st);
+
+/* ---- folder size: summed in a thread so a big folder never freezes the list ---- */
+
+typedef struct {
+	State *st;
+	char *path;
+	GCancellable *cancel;
+	guint64 bytes, files;
+} DirSizeJob;
+
+static void
+dirsize_walk(DirSizeJob *job, const char *path)
+{
+	if (g_cancellable_is_cancelled(job->cancel)) return;
+	DIR *d = opendir(path);
+	if (d == NULL) return;
+	struct dirent *e;
+	while ((e = readdir(d)) != NULL) {
+		if (g_cancellable_is_cancelled(job->cancel)) break;
+		if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+		char *child = g_build_filename(path, e->d_name, NULL);
+		struct stat sb;
+		if (lstat(child, &sb) == 0) {   /* lstat: symlinks count as themselves, never followed */
+			if (S_ISDIR(sb.st_mode)) {
+				dirsize_walk(job, child);
+			} else {
+				job->bytes += (guint64)sb.st_size;
+				job->files++;
+			}
+		}
+		g_free(child);
+	}
+	closedir(d);
+}
+
+static void
+dirsize_thread(GTask *task, gpointer source, gpointer data, GCancellable *cancel)
+{
+	dirsize_walk(data, ((DirSizeJob *)data)->path);
+	g_task_return_boolean(task, TRUE);
+}
+
+static void
+dirsize_done(GObject *source, GAsyncResult *res, gpointer data)
+{
+	DirSizeJob *job = data;
+	State *st = job->st;
+	if (!g_cancellable_is_cancelled(job->cancel)) {
+		g_free(st->dirsize_path);
+		st->dirsize_path = job->path;
+		job->path = NULL;
+		st->dirsize_bytes = job->bytes;
+		st->dirsize_files = job->files;
+		g_clear_object(&st->dirsize_cancel);
+		update_info(st);
+	}
+	g_object_unref(job->cancel);
+	g_free(job->path);
+	g_free(job);
+}
+
+/* Text for the Size field of a folder; starts the calculation when it is not known yet. */
+static char *
+dirsize_text(State *st, const char *path)
+{
+	if (st->dirsize_path && strcmp(st->dirsize_path, path) == 0) {
+		char *sz = g_format_size(st->dirsize_bytes);
+		char *t = g_strdup_printf("%s (%" G_GUINT64_FORMAT " file%s)", sz, st->dirsize_files,
+		    st->dirsize_files == 1 ? "" : "s");
+		g_free(sz);
+		return t;
+	}
+	if (st->dirsize_cancel) {
+		g_cancellable_cancel(st->dirsize_cancel);
+		g_clear_object(&st->dirsize_cancel);
+	}
+	DirSizeJob *job = g_new0(DirSizeJob, 1);
+	job->st = st;
+	job->path = g_strdup(path);
+	job->cancel = g_cancellable_new();
+	st->dirsize_cancel = g_object_ref(job->cancel);
+	GTask *task = g_task_new(NULL, job->cancel, dirsize_done, job);
+	g_task_set_task_data(task, job, NULL);
+	g_task_run_in_thread(task, dirsize_thread);
+	g_object_unref(task);
+	return g_strdup("calculating…");
+}
+
 static void
 update_info(State *st)
 {
@@ -2312,8 +2500,13 @@ update_info(State *st)
 				add_field(out, "Type", v);
 				g_free(v);
 			}
-			if (c->info_size && g_file_info_get_file_type(fi) != G_FILE_TYPE_DIRECTORY) {
-				v = g_format_size(g_file_info_get_size(fi));
+			if (c->info_size) {
+				if (g_file_info_get_file_type(fi) == G_FILE_TYPE_DIRECTORY) {
+					char *p = g_file_get_path(file);
+					v = p ? dirsize_text(st, p) : g_strdup("n/a");
+					g_free(p);
+				} else
+					v = g_format_size(g_file_info_get_size(fi));
 				add_field(out, "Size", v);
 				g_free(v);
 			}
@@ -2342,6 +2535,8 @@ update_info(State *st)
 static void
 on_selection_changed(GObject *selection, GParamSpec *pspec, gpointer user_data)
 {
+	State *st = user_data;
+	g_clear_pointer(&st->dirsize_path, g_free);   /* the folder may have changed since: measure again */
 	update_info(user_data);
 }
 

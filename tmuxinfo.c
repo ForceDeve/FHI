@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <gio/gio.h>
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -171,14 +172,26 @@ fhi_tmux_query(pid_t client, FhiTmuxFunc func, gpointer user_data)
 }
 
 pid_t
-fhi_tmux_tty_foreground(const char *tty)
+fhi_tmux_pane_foreground(pid_t pane_pid)
 {
-	if (tty == NULL || !g_str_has_prefix(tty, "/dev/")) return 0;
-	int fd = open(tty, O_RDONLY | O_NOCTTY | O_NONBLOCK);
-	if (fd < 0) return 0;
-	pid_t pgid = tcgetpgrp(fd);
-	close(fd);
-	return pgid > 0 ? pgid : 0;
+	/*
+	 * Opening the pane's tty and calling tcgetpgrp() does not work: the kernel only answers
+	 * for the caller's own controlling terminal (ENOTTY). But /proc/<pid>/stat holds the same
+	 * number: field 8, "tpgid", the foreground group of the process's controlling terminal,
+	 * and the pane's shell has the pane as its terminal.
+	 */
+	char *stat = pane_pid > 0 ? read_proc(pane_pid, "stat", NULL) : NULL;
+	if (stat == NULL) return 0;
+	pid_t pgid = 0;
+	char *rp = strrchr(stat, ')');   /* the command name (field 2) may contain spaces and ')' */
+	if (rp) {
+		int pgrp, session, tty_nr, tpgid;
+		char state;
+		if (sscanf(rp + 1, " %c %*d %d %d %d %d", &state, &pgrp, &session, &tty_nr, &tpgid) == 5 && tpgid > 0)
+			pgid = tpgid;
+	}
+	g_free(stat);
+	return pgid;
 }
 
 gboolean

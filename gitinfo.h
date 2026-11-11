@@ -18,11 +18,17 @@ typedef enum {
 /*
  * The entries of directory `cwd` (names, no slashes) that contain files of the given
  * kind. A change deep inside a folder names that top-level folder. Deleted files are
- * left out. Needs the `git` program; returns an empty array if `cwd` is not in a
- * repository. The result is cached until fhi_git_invalidate() (or a few seconds).
- * Free with g_ptr_array_unref().
+ * left out. Needs the `git` program; the list is empty if `cwd` is not in a repository.
+ *
+ * git runs in a worker thread, never here. The result is cached for a few seconds:
+ *   - cached: returned at once (free with g_ptr_array_unref()). A list that has just
+ *     expired is still returned, and refreshed in the background.
+ *   - not cached yet: returns NULL and `ready(user_data)` is called on the main loop
+ *     when the answer is in; ask again then.
+ * Call this and process the result on the main thread only.
  */
-GPtrArray *fhi_git_files(const char *cwd, FhiGitKind kind);
+typedef void (*FhiGitReadyFunc)(gpointer user_data);
+GPtrArray *fhi_git_files(const char *cwd, FhiGitKind kind, FhiGitReadyFunc ready, gpointer user_data);
 
 /* Forget the cache: something probably changed (a command just finished) */
 void fhi_git_invalidate(void);

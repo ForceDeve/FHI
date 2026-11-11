@@ -42,8 +42,8 @@ void fhi_tmux_query(pid_t client, FhiTmuxFunc func, gpointer user_data);
 /* The output of `list-clients -F` (see tmuxinfo.c) -> the line for `client`. FALSE if absent. */
 gboolean fhi_tmux_parse(const char *output, pid_t client, FhiTmuxPane *out);
 
-/* The process in front of terminal `tty` (like tcgetpgrp), 0 if it cannot be found out */
-pid_t fhi_tmux_tty_foreground(const char *tty);
+/* The foreground process group of the pane whose first process (shell) is `pane_pid`, 0 if unknown */
+pid_t fhi_tmux_pane_foreground(pid_t pane_pid);
 
 /* Was the pane's shell started by FHI (so it has FHI's zsh hooks)? */
 gboolean fhi_tmux_pane_is_fhi(pid_t pane_pid);
