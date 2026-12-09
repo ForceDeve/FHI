@@ -4,7 +4,7 @@
 the folder you're in and highlights the files the command you're typing would affect, before you
 press Enter.
 
-> **Beta (0.1.6):** usable, but little tested outside the author's machine.
+> **Beta (0.1.7):** usable, but little tested outside the author's machine.
 
 ## Features
 
@@ -34,6 +34,9 @@ press Enter.
  – `→` opens the highlighted folder inside the list (indented, nesting works,
   no `cd`); `←` closes it, or jumps from an entry back to its folder. `Enter` still `cd`s, and keeps
   whatever you were typing on the command line.
+- **Archives** – `→` on a zip, tar, 7z, rar (or jar, apk...) shows what is in it, `Enter` types the command that
+  extracts it, such as `mkdir -p ▮ && tar -xf x.tar.gz -C $_`: fill in the destination and press Enter. Uses the
+  programs you have (`tar`, `unzip`, `7z`, `unrar`). `Open with…` in the right-click menu still opens another app.
 - **Tabs** – `Ctrl+Shift+T` opens a tab (in the folder the list shows), `Ctrl+Shift+W` closes it,
   `Ctrl+PageUp/PageDown` or `Ctrl+Tab` switch. The tab bar only appears with two or more tabs, tabs
   are named after their folder, and the file list, preview and assistant / ssh panels follow the tab
@@ -60,7 +63,11 @@ press Enter.
   ControlMaster; it never asks for a password and shows "unavailable" if it cannot log in). Set
   `FHI_SSH_NO_QUERY=1` to never make that connection.
 - **Drag and drop** – drag a file or folder out of the list into a browser, Discord, a file manager
-  or any app that accepts files (upload to a git release, share in chat...). It copies, never moves.
+  or any app that accepts files, and drop files from those on the list (a folder row: into that folder) or
+  on the terminal (types the path). Between folders it moves; hold Ctrl, or drop on another drive, to copy.
+- **File management** – `Ctrl+C/X/V` copy, cut and paste files (also with other programs), `Delete` moves to the
+  trash, `Ctrl+Z` undoes, `F2` renames, `Ctrl+Shift+N` makes a folder; right click for a menu. Nothing is ever
+  overwritten. **Places** in the menu has the trash, USB drives, phones and network shares (needs `gvfs`).
 - **File-type icons** – a colored Nerd Font icon per file: languages (C, C++, Python, JS/TS, Rust,
   Go, GDScript, ...), config and data files, media, archives, and special names such as `Makefile`
   or `.gitignore`. A Symbols Nerd Font is bundled, nothing to install.
@@ -75,6 +82,19 @@ press Enter.
   last-accessed dates.
 - **Hamburger menu** (button, or `Tab` in the list) – themes and colors, cheat sheet, hidden files,
   sorting and info settings. See [Theming](#theming).
+
+## As your file manager and terminal
+
+| Call | What FHI does |
+|---|---|
+| `FHI <folder>`, `xdg-open <folder>` | opens it in a tab of the last used window (`--new-window`: in a new one) |
+| `FHI --select <file>` | opens its folder with the file highlighted |
+| `FHI --service` | answers "Show in folder" (`org.freedesktop.FileManager1`) |
+| `FHI -e <command>` | runs the command in a new window, like any `x-terminal-emulator` |
+
+To make it the default for folders: `xdg-mime default dev.forcedev.myterm.desktop inode/directory`.
+A desktop or distro that ships FHI as *the* file manager and terminal builds it with
+`-DFHI_SYSTEM_DEFAULT=ON`, which also installs the D-Bus service, the defaults and `xdg-terminal-exec`.
 
 ## Theming
 

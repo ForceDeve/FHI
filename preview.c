@@ -901,6 +901,11 @@ analyze(Ctx *ctx, GPtrArray *words)
 		if (!options_done && strcmp(t->pattern, "--") == 0) { options_done = TRUE; continue; }
 		if (!options_done && is_option(t)) {
 			g_ptr_array_add(opts, t->pattern);
+			/* unzip x.zip -d DIR */
+			if (strcmp(cmd, "unzip") == 0 && strcmp(t->pattern, "-d") == 0 && i + 1 < words->len) {
+				add_word(ctx, words->pdata[++i], FHI_ROLE_TOUCH, FHI_ROLE_CREATE);
+				continue;
+			}
 			if (kind == KIND_MOVE && i + 1 < words->len &&
 			    (strcmp(t->pattern, "-t") == 0 || strcmp(t->pattern, "--target-directory") == 0))
 				target_dir = words->pdata[++i];

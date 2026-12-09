@@ -2,8 +2,15 @@
 Type=Application
 Name=FHI Terminal
 Comment=Terminal with a file list that previews what your command will do
-Exec=FHI
+Exec=FHI %U
 Icon=fhi
 Terminal=false
-Categories=System;TerminalEmulator;Utility;
+Categories=System;FileTools;FileManager;TerminalEmulator;
+MimeType=inode/directory;x-scheme-handler/trash;
 StartupWMClass=dev.forcedev.myterm
+X-TerminalArgExec=-e
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New Window
+Exec=FHI

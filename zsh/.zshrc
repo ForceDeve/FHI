@@ -140,3 +140,28 @@ zle -N __fhi_push_line
 bindkey -M emacs $'\e[7000~' __fhi_push_line
 bindkey -M viins $'\e[7000~' __fhi_push_line
 bindkey -M vicmd $'\e[7000~' __fhi_push_line
+
+# ---------------------------------------------------------------------------
+# Extract commands
+#
+# Enter on an archive in the file list types its extract command without running
+# it. ESC [ 7001 ~ follows it: some of those commands start with "mkdir -p  && ",
+# and the cursor has to go between the two spaces, where the destination belongs.
+# ESC [ 7002 ~ comes before it when the line still holds the last such command,
+# untouched: it is thrown away instead of being set aside like something you typed.
+# ---------------------------------------------------------------------------
+__fhi_place_cursor() {
+  [[ "$BUFFER" == 'mkdir -p  && '* ]] && CURSOR=9
+  return 0
+}
+__fhi_clear_line() {
+  BUFFER=""
+  zle -K main 2>/dev/null
+}
+zle -N __fhi_place_cursor
+zle -N __fhi_clear_line
+for __fhi_map in emacs viins vicmd; do
+  bindkey -M $__fhi_map $'\e[7001~' __fhi_place_cursor
+  bindkey -M $__fhi_map $'\e[7002~' __fhi_clear_line
+done
+unset __fhi_map

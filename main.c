@@ -20,6 +20,9 @@
 #include "tmuxinfo.h"
 #include <signal.h>
 #include "theme.h"
+#include "filecalls.h"
+#include "fileops.h"
+#include "archive.h"
 #include <strings.h>
 
 /* Sort modes. For size / dates the "normal" direction is largest / newest first. */
@@ -135,9 +138,32 @@ typedef struct {
 	GtkWidget *sort_label;           /* faint "Size ↓" text, only shown when not the default sort */
 	GtkWidget *sort_dd;              /* sorting page widgets, so the keyboard can drive them */
 	GtkWidget *reverse_switch;
+
+	/* --- file manager: showing files for other programs, file operations --- */
+	char *pick_dir;                  /* "show these files in this folder": highlighted once the list has loaded */
+	GHashTable *pick_names;          /* their names (a set), shown even if hidden; NULL = none */
+	gint64 pick_until;               /* after this moment a reloaded list is left alone */
+	gboolean pick_applied;           /* done for the list as it is now */
+	GPtrArray *undo;                 /* Undo*, the newest last */
+	GtkWidget *status_label;         /* "Moved 2 files to the trash", for a few seconds */
+	guint status_timer;
+	GtkWidget *drop_row;             /* the folder row a dragged file hovers over */
+	GtkWidget *places_box;           /* the Places page of the menu */
+	GVolumeMonitor *volumes;         /* drives and phones; made when Places is first opened */
+	GtkWidget *server_entry;
+
+	/* --- archives, see archive.c --- */
+	GHashTable *archives;            /* path -> Archive: the listings of the opened ones */
+	GHashTable *archives_busy;       /* paths being listed right now (a set) */
+	GCancellable *archive_cancel;    /* stops those when the folder changes */
+	char *archive_line;              /* the extract command we typed last */
 } State;
 
 static void tab_close_later(State *st, GtkWidget *terminal);
+static void show_status(State *st, const char *text);
+static void pick_forget(State *st);
+static void select_row(State *st, guint pos);
+static gboolean list_has_focus(State *st);
 
 static void
 child_ready(VteTerminal *terminal, GPid pid, GError *error, gpointer user_data)
@@ -184,15 +210,26 @@ row_depth(GFileInfo *info)
 	       ? g_file_info_get_attribute_uint32(info, "fhi::depth") : 0;
 }
 
-/* Full path of a row (new string, free it), NULL for ghosts */
+/* Full path of the file a row stands for (new string, free it); NULL for what is not a file that
+ * can be used: ghosts, and what is inside an archive */
 static char *
 row_path(GFileInfo *info)
 {
+	if (g_file_info_get_attribute_boolean(info, "fhi::ghost") ||
+	    g_file_info_has_attribute(info, "fhi::archive")) return NULL;
 	const char *p = g_file_info_get_attribute_string(info, "fhi::path");
 	if (p) return g_strdup(p);
-	if (g_file_info_get_attribute_boolean(info, "fhi::ghost")) return NULL;
 	GFile *file = G_FILE(g_file_info_get_attribute_object(info, "standard::file"));
 	return file ? g_file_get_path(file) : NULL;
+}
+
+/* The same, but inside an archive too ("/home/me/a.zip/src/main.c"): only to find rows by */
+static char *
+peek_path(GFileInfo *info)
+{
+	if (g_file_info_has_attribute(info, "fhi::archive"))
+		return g_strdup(g_file_info_get_attribute_string(info, "fhi::path"));
+	return row_path(info);
 }
 
 /* Name that tells two siblings apart: the plain name at top level, the full path inside a peeked folder */
@@ -363,7 +400,7 @@ toggle_mark_selected(State *st)
 
 	guint pos = gtk_single_selection_get_selected(st->selection);
 	if (pos + 1 < g_list_model_get_n_items(G_LIST_MODEL(st->selection)))
-		gtk_single_selection_set_selected(st->selection, pos + 1);
+		select_row(st, pos + 1);
 }
 
 /* Ctrl+A: mark everything the list shows (or unmark all if everything already is) */
@@ -441,7 +478,7 @@ on_drag_prepare(GtkDragSource *source, double x, double y, gpointer user_data)
 		g_object_set_data(G_OBJECT(source), "fhi-multi", NULL);
 	}
 	GdkContentProvider *provider = gdk_content_provider_new_typed(GDK_TYPE_FILE_LIST, list);
-	g_object_unref(list);
+	g_boxed_free(GDK_TYPE_FILE_LIST, list);   /* not a GObject */
 	return provider;
 }
 
@@ -488,7 +525,9 @@ setup_item(GtkSignalListItemFactory *factory, GtkListItem *item, gpointer user_d
 	gtk_box_append(GTK_BOX(box), label);
 
 	GtkDragSource *drag = gtk_drag_source_new();
-	gtk_drag_source_set_actions(drag, GDK_ACTION_COPY);   /* never move or delete the original */
+	/* MOVE is for dropping on a folder, here or in another file manager; whoever takes the
+	 * files moves them. FHI itself never deletes the original when a drag ends. */
+	gtk_drag_source_set_actions(drag, GDK_ACTION_COPY | GDK_ACTION_MOVE);
 	g_signal_connect(drag, "prepare", G_CALLBACK(on_drag_prepare), user_data);
 	g_signal_connect(drag, "drag-begin", G_CALLBACK(on_drag_begin), NULL);
 	g_signal_connect(drag, "drag-cancel", G_CALLBACK(on_drag_cancel), NULL);
@@ -509,7 +548,7 @@ update_row_icon(State *st, GtkWidget *box)
 	const char *color;
 	const char *glyph = fhi_file_icon(g_file_info_get_name(info), is_dir, &color);
 	if (is_dir && g_hash_table_size(st->expanded) > 0) {
-		char *path = row_path(info);
+		char *path = peek_path(info);
 		if (path && g_hash_table_contains(st->expanded, path)) glyph = "\uf07c";   /* open folder */
 		g_free(path);
 	}
@@ -544,6 +583,10 @@ bind_item(GtkSignalListItemFactory *factory, GtkListItem *item, gpointer user_da
 		gtk_widget_add_css_class(box, "fhi-ghost");
 	else
 		gtk_widget_remove_css_class(box, "fhi-ghost");
+	if (g_file_info_has_attribute(info, "fhi::archive"))
+		gtk_widget_add_css_class(box, "fhi-inarchive");
+	else
+		gtk_widget_remove_css_class(box, "fhi-inarchive");
 
 	apply_row_style(st, box);
 }
@@ -883,7 +926,7 @@ on_title_changed(VteTerminal *terminal, gpointer user_data)
 
 static void peek_refresh(State *st);
 static void peek_clear_all(State *st);
-static gboolean list_has_focus(State *st);
+static void archives_clear(State *st);
 
 /* Runs once GTK is idle, i.e. after it has finished handling the file change. */
 static gboolean
@@ -925,6 +968,7 @@ tab_set_title(State *st, GtkWidget *terminal, const char *path)
 	if (path == NULL) base = g_strdup("shell");
 	else if (strcmp(path, g_get_home_dir()) == 0) base = g_strdup("~");
 	else if (strcmp(path, "/") == 0) base = g_strdup("/");
+	else if (fhi_trash_is_dir(path)) base = g_strdup("Trash");
 	else base = g_path_get_basename(path);
 	gtk_notebook_set_tab_label_text(GTK_NOTEBOOK(st->notebook), terminal, base);
 	g_free(base);
@@ -942,6 +986,7 @@ sidebar_set_dir(State *st, GFile *file)
 		 * hand the focus to the terminal. Take it back afterwards. */
 		gboolean had_focus = list_has_focus(st);
 		peek_clear_all(st);
+		archives_clear(st);
 		gtk_directory_list_set_file(list, file);
 		if (had_focus) gtk_widget_grab_focus(st->list_view);
 	}
@@ -1017,7 +1062,10 @@ foreground_pid(State *st)
 static pid_t
 effective_shell_pid(State *st)
 {
-	return tmux_mode(st) ? st->tmux_pane_pid : st->shell_pid;
+	if (tmux_mode(st)) return st->tmux_pane_pid;
+	/* `FHI -e vim`: there is no shell in this tab, so never type a cd into it */
+	if (g_object_get_data(G_OBJECT(st->terminal), "fhi-command")) return -1;
+	return st->shell_pid;
 }
 
 static char *
@@ -1086,10 +1134,141 @@ peek_clear_all(State *st)
 	g_list_store_remove_all(st->peeks);
 }
 
+/* ---- archives: the same, but the rows come from the archive's listing ---- */
+
+typedef struct {
+	gint64 mtime, size;     /* of the archive when it was listed */
+	GPtrArray *members;     /* FhiMember */
+} Archive;
+
+static void
+archive_free(gpointer p)
+{
+	Archive *a = p;
+	g_ptr_array_unref(a->members);
+	g_free(a);
+}
+
+typedef struct { State *st; char *path; } ArchiveJob;
+
+static void peek_open(State *st, GFileInfo *info);
+
+static void
+on_archive_listed(GObject *source, GAsyncResult *res, gpointer user_data)
+{
+	ArchiveJob *job = user_data;
+	State *st = job->st;
+	GError *error = NULL;
+	GPtrArray *members = fhi_archive_list_finish(res, &error);
+	struct stat sb;
+	if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+		/* the list went to another folder; it forgot about us already */
+	} else {
+		g_hash_table_remove(st->archives_busy, job->path);
+		if (error) {
+			show_status(st, error->message);
+		} else if (stat(job->path, &sb) == 0) {
+			if (members->len == 0) show_status(st, "The archive is empty");
+			Archive *a = g_new0(Archive, 1);
+			a->mtime = sb.st_mtime;
+			a->size = sb.st_size;
+			a->members = g_steal_pointer(&members);
+			g_hash_table_replace(st->archives, g_strdup(job->path), a);
+
+			/* now open it, if its row is still there */
+			GFileInfo *found = NULL;
+			guint n = g_list_model_get_n_items(G_LIST_MODEL(st->selection));
+			for (guint i = 0; i < n && found == NULL; i++) {
+				GFileInfo *row = g_list_model_get_item(G_LIST_MODEL(st->selection), i);
+				char *rp = row_path(row);
+				if (g_strcmp0(rp, job->path) == 0) found = g_object_ref(row);
+				g_free(rp);
+				g_object_unref(row);
+			}
+			if (found) peek_open(st, found);
+			g_clear_object(&found);
+		}
+	}
+	g_clear_error(&error);
+	if (members) g_ptr_array_unref(members);
+	g_free(job->path);
+	g_free(job);
+}
+
+/* Forget the listings (the list shows another folder now) */
+static void
+archives_clear(State *st)
+{
+	g_cancellable_cancel(st->archive_cancel);
+	g_object_unref(st->archive_cancel);
+	st->archive_cancel = g_cancellable_new();
+	g_hash_table_remove_all(st->archives);
+	g_hash_table_remove_all(st->archives_busy);
+}
+
+/*
+ * Open the archive, or the folder inside one, that `info` is the row of: `path` as peek_path()
+ * says. An archive that was not listed yet is listed first, in the background.
+ */
+static void
+peek_open_archive(State *st, GFileInfo *info, const char *path)
+{
+	const char *in = g_file_info_get_attribute_string(info, "fhi::archive");
+	const char *archive = in ? in : path;
+	struct stat sb;
+	if (stat(archive, &sb) != 0) return;
+	Archive *a = g_hash_table_lookup(st->archives, archive);
+	if (a == NULL || a->mtime != sb.st_mtime || a->size != sb.st_size) {
+		if (g_hash_table_contains(st->archives_busy, archive)) return;
+		g_hash_table_add(st->archives_busy, g_strdup(archive));
+		ArchiveJob *job = g_new0(ArchiveJob, 1);
+		job->st = st;
+		job->path = g_strdup(archive);
+		fhi_archive_list(archive, st->archive_cancel, on_archive_listed, job);
+		return;
+	}
+
+	GPtrArray *children = fhi_archive_children(a->members, in ? path + strlen(archive) + 1 : "");
+	GPtrArray *rows = g_ptr_array_new_with_free_func(g_object_unref);
+	for (guint i = 0; i < children->len && rows->len < 2000; i++) {
+		const FhiMember *m = children->pdata[i];
+		GFileInfo *row = g_file_info_new();
+		char *full = g_strconcat(path, "/", m->path, NULL);
+		g_file_info_set_name(row, m->path);
+		g_file_info_set_display_name(row, m->path);
+		g_file_info_set_file_type(row, m->is_dir ? G_FILE_TYPE_DIRECTORY : G_FILE_TYPE_REGULAR);
+		g_file_info_set_size(row, 0);
+		g_file_info_set_attribute_uint32(row, "fhi::depth", row_depth(info) + 1);
+		g_file_info_set_attribute_string(row, "fhi::parent", path);
+		g_file_info_set_attribute_string(row, "fhi::path", full);
+		g_file_info_set_attribute_string(row, "fhi::archive", archive);
+		g_ptr_array_add(rows, row);
+		g_free(full);
+	}
+	/* like in peek_open: the sorter needs the opened row first */
+	g_hash_table_replace(st->peek_info, g_strdup(path), g_object_ref(info));
+	g_hash_table_add(st->expanded, g_strdup(path));
+	g_list_store_splice(st->peeks, g_list_model_get_n_items(G_LIST_MODEL(st->peeks)), 0, rows->pdata, rows->len);
+	g_ptr_array_unref(rows);
+	g_ptr_array_unref(children);
+	refresh_row_icons(st);
+}
+
 static void
 peek_open(State *st, GFileInfo *info)
 {
 	if (g_file_info_get_attribute_boolean(info, "fhi::ghost")) return;
+	gboolean in_archive = g_file_info_has_attribute(info, "fhi::archive");
+	gboolean is_dir = g_file_info_get_file_type(info) == G_FILE_TYPE_DIRECTORY;
+	if (in_archive ? is_dir : !is_dir && fhi_archive_can_list(g_file_info_get_name(info))) {
+		char *ap = peek_path(info);
+		if (ap && row_depth(info) + 1 < PEEK_MAX_DEPTH && !g_hash_table_contains(st->expanded, ap) &&
+		    (in_archive || g_file_test(ap, G_FILE_TEST_IS_REGULAR)))
+			peek_open_archive(st, info, ap);
+		gboolean folder = ap && !in_archive && g_file_test(ap, G_FILE_TEST_IS_DIR);   /* a link to a folder called x.zip */
+		g_free(ap);
+		if (!folder) return;
+	}
 	GFile *file = G_FILE(g_file_info_get_attribute_object(info, "standard::file"));
 	char *path = row_path(info);
 	guint depth = row_depth(info) + 1;
@@ -1157,14 +1336,42 @@ peek_close(State *st, const char *path_in)
 	refresh_row_icons(st);
 }
 
-/* Highlight the row at `pos` and make sure it is on screen */
+/* Give the highlighted row the keyboard focus too, if the list has it. FALSE: the row has no widget (yet) */
+static gboolean
+focus_selected_row(State *st)
+{
+	gpointer info = gtk_single_selection_get_selected_item(st->selection);
+	if (info == NULL || !list_has_focus(st)) return TRUE;
+	GHashTableIter it;
+	gpointer box;
+	g_hash_table_iter_init(&it, st->bound_rows);
+	while (g_hash_table_iter_next(&it, &box, NULL))
+		if (g_object_get_data(G_OBJECT(box), "fhi-info") == info) {
+			GtkWidget *row = gtk_widget_get_parent(box);
+			if (row) gtk_widget_grab_focus(row);
+			return TRUE;
+		}
+	return FALSE;
+}
+
+static gboolean
+focus_row_later(gpointer user_data)
+{
+	focus_selected_row(user_data);
+	return G_SOURCE_REMOVE;
+}
+
+/*
+ * Highlight the row at `pos` and make sure it is on screen. GTK keeps a separate "focused" row,
+ * which is where the arrow keys start from: it has to move along. A row that is far away only
+ * gets a widget once it was scrolled to.
+ */
 static void
 select_row(State *st, guint pos)
 {
 	gtk_single_selection_set_selected(st->selection, pos);
-#if GTK_CHECK_VERSION(4, 10, 0)
 	gtk_widget_activate_action(st->list_view, "list.scroll-to-item", "u", pos);
-#endif
+	if (!focus_selected_row(st)) g_timeout_add(60, focus_row_later, st);
 }
 
 /*
@@ -1176,7 +1383,7 @@ peek_key(State *st, gboolean open)
 {
 	GFileInfo *info = gtk_single_selection_get_selected_item(st->selection);   /* not ours */
 	if (info == NULL) return;
-	char *path = row_path(info);
+	char *path = peek_path(info);
 	if (path == NULL) return;   /* ghost */
 	gboolean is_open = g_hash_table_contains(st->expanded, path);
 	guint pos = gtk_single_selection_get_selected(st->selection);
@@ -1191,7 +1398,7 @@ peek_key(State *st, gboolean open)
 		const char *parent = g_file_info_get_attribute_string(info, "fhi::parent");
 		for (guint i = 0; parent && i < pos; i++) {
 			GFileInfo *row = g_list_model_get_item(G_LIST_MODEL(st->selection), i);
-			char *rp = row_path(row);
+			char *rp = peek_path(row);
 			gboolean hit = g_strcmp0(rp, parent) == 0;
 			g_free(rp);
 			g_object_unref(row);
@@ -1280,7 +1487,7 @@ peek_rescan(State *st)
 
 	/* keep the highlighted row on the same file */
 	GFileInfo *sel = gtk_single_selection_get_selected_item(st->selection);
-	char *sel_path = sel ? row_path(sel) : NULL;
+	char *sel_path = sel ? peek_path(sel) : NULL;
 	gboolean had_focus = list_has_focus(st);
 
 	peek_clear_all(st);
@@ -1294,7 +1501,7 @@ peek_rescan(State *st)
 		guint n = g_list_model_get_n_items(m);
 		for (guint i = 0; i < n; i++) {
 			GFileInfo *row = g_list_model_get_item(m, i);
-			char *rp = row_path(row);
+			char *rp = peek_path(row);
 			gboolean hit = g_strcmp0(rp, sel_path) == 0;
 			g_free(rp);
 			g_object_unref(row);
@@ -1427,10 +1634,55 @@ editor_open_file(State *st, Foreground fg, const char *path)
 }
 
 /*
+ * Type the command that extracts the archive `path`, with the cursor where the destination
+ * goes. It does not run: that is up to you. Whatever was on the line is set aside.
+ */
+static void
+type_extract_command(State *st, const char *path)
+{
+	if (!shell_is_foreground(st)) {
+		show_status(st, "The terminal is busy with another program");
+		return;
+	}
+	char *dir = list_dir_path(st);
+	char *parent = g_path_get_dirname(path);
+	char *base = g_path_get_basename(path);
+	char *word;
+	if (g_strcmp0(dir, parent) != 0) word = g_strdup(path);   /* in a folder opened with the right arrow */
+	else if (strchr("-@", base[0]) || strchr(base, ':'))      /* would be an option, or another computer (tar) */
+		word = g_strconcat("./", base, NULL);
+	else word = g_strdup(base);
+	char *quoted = shell_quote_typed(word);
+	const char *missing = NULL;
+	char *line = fhi_archive_command(base, quoted, &missing);
+	if (line) {
+		/* Enter on one archive after the other: replace our own line, keep what you typed */
+		gboolean ours = st->archive_line && g_strcmp0(st->last_buffer, st->archive_line) == 0;
+		type_into_terminal(st, ours ? "\033[7002~" : "\033[7000~");
+		/* pasted, not typed: plugins that complete quotes and the like keep out of it */
+		vte_terminal_paste_text(VTE_TERMINAL(st->terminal), line);
+		type_into_terminal(st, "\033[7001~");
+		g_free(st->archive_line);
+		st->archive_line = line;
+		gtk_widget_grab_focus(st->terminal);
+	} else if (missing) {
+		char *text = g_strdup_printf("Install %s to extract this", missing);
+		show_status(st, text);
+		g_free(text);
+	}
+	g_free(quoted);
+	g_free(word);
+	g_free(base);
+	g_free(parent);
+	g_free(dir);
+}
+
+/*
  * Enter (or double click) on a row of the file list.
  * GtkListView emits "activate" with the row number ("position").
  *   - directory -> make the terminal cd into it (the list follows by itself,
  *                  through on_cwd_changed, once the next prompt appears)
+ *   - archive   -> type the command that extracts it, for you to finish
  *   - text file while vim / nano is open -> save, and continue in that file
  *   - file      -> open it with the default application
  */
@@ -1463,6 +1715,8 @@ on_row_activated(GtkListView *view, guint position, gpointer user_data)
 				g_free(quoted);
 				g_free(path);
 			}
+		} else if (fhi_archive_is(g_file_info_get_name(info)) && g_file_peek_path(file) != NULL) {
+			type_extract_command(st, g_file_peek_path(file));
 		} else {
 			Foreground fg = foreground_kind(st);
 			char *path = (fg == FG_VIM || fg == FG_NANO) && is_text_file(file) ? g_file_get_path(file) : NULL;
@@ -1552,18 +1806,12 @@ paste_from_clipboard(State *st)
  * Any other program in front: do nothing, we would only type garbage into it.
  */
 static void
-paste_selected_path(State *st)
+paste_paths(State *st, GPtrArray *paths /* taken */)
 {
 	Foreground fg = foreground_kind(st);
-	if (fg == FG_OTHER) return;
-
-	/* the marked files, or just the highlighted one */
-	GPtrArray *paths = marked_paths(st);
-	if (paths->len == 0) {
-		/* "selected item" is owned by the selection model: do not unref it */
-		GFileInfo *info = gtk_single_selection_get_selected_item(st->selection);
-		char *path = info ? row_path(info) : NULL;
-		if (path) g_ptr_array_add(paths, path);
+	if (fg == FG_OTHER) {
+		g_ptr_array_unref(paths);
+		return;
 	}
 	/* a path with control characters would be typed as keys */
 	for (guint i = paths->len; i-- > 0; )
@@ -1611,10 +1859,31 @@ paste_selected_path(State *st)
 	}
 	g_string_free(text, TRUE);
 	g_ptr_array_unref(paths);
-	marks_clear(st);   /* done with them: no need to unmark by hand */
 
 	/* The user will want to keep typing, so go back to the terminal */
 	gtk_widget_grab_focus(st->terminal);
+}
+
+/* The marked files, or just the highlighted one (new array of new strings; may be empty) */
+static GPtrArray *
+chosen_paths(State *st)
+{
+	GPtrArray *paths = marked_paths(st);
+	if (paths->len == 0) {
+		/* "selected item" is owned by the selection model: do not unref it */
+		GFileInfo *info = gtk_single_selection_get_selected_item(st->selection);
+		char *path = info ? row_path(info) : NULL;
+		if (path) g_ptr_array_add(paths, path);
+	}
+	return paths;
+}
+
+static void
+paste_selected_path(State *st)
+{
+	if (foreground_kind(st) == FG_OTHER) return;
+	paste_paths(st, chosen_paths(st));
+	marks_clear(st);   /* done with them: no need to unmark by hand */
 }
 
 
@@ -1856,9 +2125,10 @@ check_shell_support(gpointer user_data)
 
 /* Start zsh in `terminal`, with FHI's startup files (see zsh/.zshrc) */
 static void
-spawn_shell(State *st, GtkWidget *terminal, const char *cwd)
+spawn_shell(State *st, GtkWidget *terminal, const char *cwd, char **run)
 {
-	char *command[] = { "zsh", NULL };
+	char *zsh[] = { "zsh", NULL };
+	char **command = run ? run : zsh;
 
 	/*
 	 * Make zsh load OUR startup files (see zsh/.zshrc), which in turn load the
@@ -1877,8 +2147,11 @@ spawn_shell(State *st, GtkWidget *terminal, const char *cwd)
 	}
 	envp = g_environ_setenv(envp, "FHI_USER_ZDOTDIR", user_zdotdir, TRUE);
 	envp = g_environ_setenv(envp, "FHI_ZDOTDIR", FHI_ZSH_DIR, TRUE);
-	envp = g_environ_setenv(envp, "ZDOTDIR", FHI_ZSH_DIR, TRUE);
+	if (run == NULL) envp = g_environ_setenv(envp, "ZDOTDIR", FHI_ZSH_DIR, TRUE);
 	g_free(own);
+	/* these were for our own window, not for programs started in it */
+	envp = g_environ_unsetenv(envp, "XDG_ACTIVATION_TOKEN");
+	envp = g_environ_unsetenv(envp, "DESKTOP_STARTUP_ID");
 
 	vte_terminal_spawn_async(VTE_TERMINAL(terminal),
 	    VTE_PTY_DEFAULT,
@@ -1904,9 +2177,10 @@ tabs_update_bar(State *st)
 	gtk_notebook_set_show_tabs(GTK_NOTEBOOK(st->notebook), gtk_notebook_get_n_pages(GTK_NOTEBOOK(st->notebook)) > 1);
 }
 
-/* A new tab, starting in `cwd` (NULL = home). `select`: bring it to the front. */
+/* A new tab, starting in `cwd` (NULL = home). `select`: bring it to the front.
+ * `run`: a command instead of zsh, normally NULL. */
 static void
-tab_new(State *st, const char *cwd, gboolean select)
+tab_new(State *st, const char *cwd, gboolean select, char **run)
 {
 	GtkNotebook *nb = GTK_NOTEBOOK(st->notebook);
 	GtkWidget *terminal = vte_terminal_new();
@@ -1929,7 +2203,10 @@ tab_new(State *st, const char *cwd, gboolean select)
 
 	apply_terminal_theme_one(st, VTE_TERMINAL(terminal));
 	apply_terminal_font(st, VTE_TERMINAL(terminal));
-	spawn_shell(st, terminal, cwd);
+	/* what the list shows until the shell reports its folder */
+	g_object_set_data_full(G_OBJECT(terminal), "fhi-start-dir", g_strdup(cwd), g_free);
+	if (run) g_object_set_data(G_OBJECT(terminal), "fhi-command", GINT_TO_POINTER(1));
+	spawn_shell(st, terminal, cwd, run);
 	if (select) {
 		gtk_notebook_set_current_page(nb, num);
 		gtk_widget_grab_focus(terminal);
@@ -1952,6 +2229,11 @@ on_tab_switched(GtkNotebook *nb, GtkWidget *page, guint num, gpointer user_data)
 	const char *uri = vte_terminal_get_current_directory_uri(VTE_TERMINAL(page));
 	if (uri) {
 		GFile *file = g_file_new_for_uri(uri);
+		sidebar_set_dir(st, file);
+		g_object_unref(file);
+	} else {
+		const char *start = g_object_get_data(G_OBJECT(page), "fhi-start-dir");
+		GFile *file = g_file_new_for_path(start ? start : g_get_home_dir());
 		sidebar_set_dir(st, file);
 		g_object_unref(file);
 	}
@@ -1978,8 +2260,9 @@ tab_close_cb(gpointer data)
 {
 	CloseJob *job = data;
 	State *st = job->st;
-	GtkNotebook *nb = GTK_NOTEBOOK(st->notebook);
-	int num = gtk_notebook_page_num(nb, job->terminal);
+	GtkNotebook *nb = st->notebook ? GTK_NOTEBOOK(st->notebook) : NULL;
+	/* closing the window ends every shell: then there is no notebook left to take tabs out of */
+	int num = nb ? gtk_notebook_page_num(nb, job->terminal) : -1;
 	if (num >= 0) {
 		if (gtk_notebook_get_n_pages(nb) <= 1) {
 			gtk_window_destroy(GTK_WINDOW(st->window));   /* the last tab: leave */
@@ -2018,11 +2301,1236 @@ on_new_tab_clicked(GtkButton *button, gpointer user_data)
 {
 	State *st = user_data;
 	char *dir = list_dir_path(st);
-	tab_new(st, dir, TRUE);
+	tab_new(st, dir, TRUE, NULL);
 	g_free(dir);
 }
 
 static void menu_set_open(State *st, gboolean open);
+static void filter_end(State *st, gboolean clear);
+
+/* ======================================================================== */
+/* File manager                                                               */
+/*                                                                            */
+/* Showing folders and files for other programs (see filecalls.c), and copy,   */
+/* move, rename, trash, undo in the list (the work itself is in fileops.c).    */
+/* ======================================================================== */
+
+static gboolean
+status_hide(gpointer user_data)
+{
+	State *st = user_data;
+	st->status_timer = 0;
+	gtk_widget_set_visible(st->status_label, FALSE);
+	return G_SOURCE_REMOVE;
+}
+
+/* A line under the file list that goes away by itself */
+static void
+show_status(State *st, const char *text)
+{
+	gtk_label_set_text(GTK_LABEL(st->status_label), text);
+	gtk_widget_set_visible(st->status_label, TRUE);
+	if (st->status_timer) g_source_remove(st->status_timer);
+	st->status_timer = g_timeout_add_seconds(6, status_hide, st);
+}
+
+/* ---- "show this file": highlight it once the list has loaded ---- */
+
+static void
+pick_forget(State *st)
+{
+	if (st->pick_names == NULL) return;
+	g_clear_pointer(&st->pick_names, g_hash_table_unref);
+	g_clear_pointer(&st->pick_dir, g_free);
+	gtk_filter_changed(st->hidden_filter, GTK_FILTER_CHANGE_DIFFERENT);   /* hidden files it showed */
+}
+
+/* The same folder, whatever links lead to it? */
+static gboolean
+same_dir(const char *a, const char *b)
+{
+	struct stat sa, sb;
+	return a && b && stat(a, &sa) == 0 && stat(b, &sb) == 0 && sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+}
+
+static gboolean
+pick_apply(gpointer user_data)
+{
+	State *st = user_data;
+	if (st->pick_names == NULL || st->pick_applied || gtk_directory_list_is_loading(st->dir_list))
+		return G_SOURCE_REMOVE;
+	char *dir = list_dir_path(st);
+	gboolean here = same_dir(dir, st->pick_dir);
+	g_free(dir);
+	if (!here) {   /* not there yet, or gone somewhere else since */
+		if (g_get_monotonic_time() > st->pick_until) pick_forget(st);
+		return G_SOURCE_REMOVE;
+	}
+
+	gboolean several = g_hash_table_size(st->pick_names) > 1;
+	guint first = GTK_INVALID_LIST_POSITION;
+	guint n = g_list_model_get_n_items(G_LIST_MODEL(st->selection));
+	for (guint i = 0; i < n; i++) {
+		GFileInfo *info = g_list_model_get_item(G_LIST_MODEL(st->selection), i);
+		char *path = row_depth(info) == 0 ? row_path(info) : NULL;   /* NULL for a ghost */
+		if (path && g_hash_table_contains(st->pick_names, g_file_info_get_name(info))) {
+			if (first == GTK_INVALID_LIST_POSITION) first = i;
+			if (several) g_hash_table_add(st->marked, g_strdup(path));
+		}
+		g_free(path);
+		g_object_unref(info);
+	}
+	if (first != GTK_INVALID_LIST_POSITION) {
+		st->pick_applied = TRUE;
+		select_row(st, first);
+		if (several) marks_changed(st);
+	}
+	return G_SOURCE_REMOVE;
+}
+
+/* The row can only be scrolled to once the list has a size (a new window has none at first) */
+static gboolean
+pick_scroll(gpointer user_data)
+{
+	State *st = user_data;
+	pick_apply(st);
+	if (st->pick_names && st->pick_applied) select_row(st, gtk_single_selection_get_selected(st->selection));
+	return G_SOURCE_REMOVE;
+}
+
+static void
+on_dir_loading(GObject *list, GParamSpec *pspec, gpointer user_data)
+{
+	State *st = user_data;
+	if (st->pick_names == NULL) return;
+	if (gtk_directory_list_is_loading(GTK_DIRECTORY_LIST(list))) {
+		/* reloading (zsh's first prompt does that): the highlight is lost, so set it again.
+		 * Later than that it is the user going somewhere, and none of our business. */
+		if (g_get_monotonic_time() < st->pick_until) st->pick_applied = FALSE;
+	} else {
+		g_idle_add(pick_apply, st);   /* not now: the models are in the middle of changing */
+	}
+}
+
+/* Highlight the files of `show` in its folder, which the list shows or is about to */
+static void
+pick_files(State *st, const FhiShow *show)
+{
+	pick_forget(st);
+	if (show->names->len == 0) return;
+	st->pick_dir = g_strdup(show->dir);
+	st->pick_names = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	for (guint i = 0; i < show->names->len; i++) g_hash_table_add(st->pick_names, g_strdup(show->names->pdata[i]));
+	st->pick_until = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
+	st->pick_applied = FALSE;
+	gtk_filter_changed(st->hidden_filter, GTK_FILTER_CHANGE_DIFFERENT);
+	gtk_widget_grab_focus(st->list_view);
+	g_idle_add(pick_apply, st);
+	g_timeout_add(400, pick_scroll, st);
+}
+
+/* Show a folder in a tab: the one that is there already, or a new one */
+static void
+show_folder(State *st, const FhiShow *show)
+{
+	menu_set_open(st, FALSE);
+	GtkNotebook *nb = GTK_NOTEBOOK(st->notebook);
+	int found = -1;
+	for (int i = 0; i < gtk_notebook_get_n_pages(nb) && found < 0; i++) {
+		GtkWidget *page = gtk_notebook_get_nth_page(nb, i);
+		if (g_object_get_data(G_OBJECT(page), "fhi-command")) continue;
+		/* the tab in front may show something else than its shell's folder (tmux, ssh) */
+		if (page == st->terminal && (tmux_mode(st) || !gtk_widget_get_sensitive(st->left_panel))) continue;
+		const char *uri = vte_terminal_get_current_directory_uri(VTE_TERMINAL(page));
+		char *path = uri ? g_filename_from_uri(uri, NULL, NULL)
+		                 : g_strdup(g_object_get_data(G_OBJECT(page), "fhi-start-dir"));
+		if (same_dir(path, show->dir)) found = i;
+		g_free(path);
+	}
+	if (found >= 0) gtk_notebook_set_current_page(nb, found);
+	else tab_new(st, show->dir, TRUE, NULL);
+	if (show->names->len > 0) filter_end(st, TRUE);   /* a filter could hide the file */
+	pick_files(st, show);
+}
+
+static void
+show_folder_path(State *st, const char *dir)
+{
+	FhiShow show = { (char *)dir, g_ptr_array_new(), NULL };
+	show_folder(st, &show);
+	g_ptr_array_unref(show.names);
+}
+
+/* ---- network shares, phones, drives ---- */
+
+typedef struct { State *st; GFile *file; } RemoteJob;
+
+static void
+on_remote_mounted(GObject *source, GAsyncResult *res, gpointer user_data)
+{
+	RemoteJob *job = user_data;
+	GError *error = NULL;
+	g_file_mount_enclosing_volume_finish(G_FILE(source), res, &error);
+	if (error && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_ALREADY_MOUNTED)) {
+		if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_FAILED_HANDLED)) show_status(job->st, error->message);
+	} else {
+		char *path = g_file_get_path(job->file);
+		char *dir = NULL;
+		if (path && g_file_test(path, G_FILE_TEST_IS_DIR)) dir = g_strdup(path);
+		else if (path) dir = g_path_get_dirname(path);
+		if (dir) show_folder_path(job->st, dir);
+		else show_status(job->st, "Connected, but it has no folder here (is gvfs-fuse installed?)");
+		g_free(dir);
+		g_free(path);
+	}
+	g_clear_error(&error);
+	g_object_unref(job->file);
+	g_free(job);
+}
+
+/* Connect to a share or phone (asks for a password if needed), then show it */
+static void
+show_remote(State *st, GFile *file)
+{
+	RemoteJob *job = g_new0(RemoteJob, 1);
+	job->st = st;
+	job->file = g_object_ref(file);
+	char *uri = g_file_get_uri(file);
+	char *text = g_strdup_printf("Connecting to %s…", uri);
+	show_status(st, text);
+	g_free(text);
+	g_free(uri);
+	GMountOperation *ask = gtk_mount_operation_new(GTK_WINDOW(st->window));
+	g_file_mount_enclosing_volume(file, G_MOUNT_MOUNT_NONE, ask, NULL, on_remote_mounted, job);
+	g_object_unref(ask);
+}
+
+/* `FHI <folder>` was started, or a browser's "Show in folder" (filecalls.c) */
+static void
+on_open_call(const char *const *uris, gboolean select, const char *token, gpointer user_data)
+{
+	State *st = user_data;
+	GPtrArray *shows = fhi_calls_group(uris, select);
+	for (guint i = 0; i < shows->len; i++) {
+		FhiShow *s = shows->pdata[i];
+		if (s->dir) show_folder(st, s);
+		else show_remote(st, s->remote);
+	}
+	g_ptr_array_unref(shows);
+	if (token[0]) gtk_window_set_startup_id(GTK_WINDOW(st->window), token);   /* Wayland: may we come to the front? */
+	gtk_window_present(GTK_WINDOW(st->window));
+}
+
+static void
+on_window_active(GObject *window, GParamSpec *pspec, gpointer user_data)
+{
+	if (gtk_window_is_active(GTK_WINDOW(window))) fhi_calls_claim();
+}
+
+/* ---- operations and undo ---- */
+
+typedef struct {
+	FhiOpKind kind;      /* what was done */
+	GPtrArray *items;    /* FhiOpItem */
+} Undo;
+
+static void
+undo_free(gpointer p)
+{
+	Undo *u = p;
+	g_ptr_array_unref(u->items);
+	g_free(u);
+}
+
+#define UNDO_MAX 50
+
+static void
+undo_push(State *st, FhiOpKind kind, GPtrArray *items /* taken */)
+{
+	Undo *u = g_new0(Undo, 1);
+	u->kind = kind;
+	u->items = items;
+	g_ptr_array_add(st->undo, u);
+	if (st->undo->len > UNDO_MAX) g_ptr_array_remove_index(st->undo, 0);
+}
+
+enum { OP_NORMAL, OP_IS_UNDO, OP_RESTORE };
+
+static void
+on_op_done(FhiOp *op, gpointer user_data)
+{
+	State *st = user_data;
+	guint n = op->done->len;
+	static const char *const what[] = { "Copied", "Moved", "Trashed", "Deleted" };
+	const char *word = op->tag == OP_IS_UNDO ? "Undone:" : op->tag == OP_RESTORE ? "Restored" : what[op->kind];
+	GString *text = g_string_new(NULL);
+	if (n > 0) g_string_append_printf(text, "%s %u item%s. ", word, n, n == 1 ? "" : "s");
+	if (op->failed > 0) g_string_append_printf(text, "%u failed: %s", op->failed, op->error);
+
+	if (n > 0 && op->tag == OP_NORMAL && op->kind != FHI_OP_DELETE) {
+		undo_push(st, op->kind, g_steal_pointer(&op->done));
+		if (op->failed == 0) g_string_append(text, "Ctrl+Z undoes it.");
+	}
+	show_status(st, g_strstrip(text->str));
+	g_string_free(text, TRUE);
+	if (st->resync_timer == 0) st->resync_timer = g_timeout_add(300, resync_directory, st);
+	if (st->preview_idle == 0) st->preview_idle = g_idle_add(preview_idle_cb, st);
+	peek_rescan(st);   /* opened folders are not watched */
+}
+
+/* Start `op`, or drop it if there is nothing to do */
+static void
+op_start(State *st, FhiOp *op, int tag)
+{
+	if (op->todo->len == 0) {
+		fhi_op_free(op);
+		return;
+	}
+	op->tag = tag;
+	if (op->todo->len > 1 || op->kind == FHI_OP_COPY) show_status(st, "Working…");
+	fhi_op_run(op, on_op_done, st);
+}
+
+static void
+undo_last(State *st)
+{
+	if (st->undo->len == 0) {
+		show_status(st, "Nothing to undo");
+		return;
+	}
+	Undo *u = g_ptr_array_steal_index(st->undo, st->undo->len - 1);
+	/* a copy is undone by trashing the copies; everything else by moving back */
+	FhiOp *op = fhi_op_new(u->kind == FHI_OP_COPY ? FHI_OP_TRASH : FHI_OP_MOVE, NULL);
+	for (guint i = u->items->len; i-- > 0; ) {
+		FhiOpItem *it = u->items->pdata[i];
+		if (it->to == NULL) continue;   /* trashed, but we could not find out where to */
+		if (u->kind == FHI_OP_COPY) fhi_op_add(op, it->to, NULL);
+		else fhi_op_add(op, it->to, it->from);
+	}
+	undo_free(u);
+	op_start(st, op, OP_IS_UNDO);
+}
+
+/* Copy or move `files` (GFile*) into folder `dest`. Files that are in it already are left alone
+ * unless `same_too` (pasting a copy next to the original). `move_near`: copy files that are on
+ * another drive, like every file manager does when dragging. */
+static void
+transfer(State *st, GSList *files, const char *dest, gboolean move, gboolean same_too, gboolean move_near)
+{
+	GFile *dir = g_file_new_for_path(dest);
+	FhiOp *op[2] = { fhi_op_new(FHI_OP_COPY, dir), fhi_op_new(FHI_OP_MOVE, dir) };
+	struct stat sd, sf;
+	gboolean dest_ok = stat(dest, &sd) == 0;
+	for (GSList *l = files; l; l = l->next) {
+		GFile *f = l->data;
+		GFile *parent = g_file_get_parent(f);
+		char *parent_path = parent ? g_file_get_path(parent) : NULL;
+		gboolean same = same_dir(parent_path, dest);
+		g_free(parent_path);
+		g_clear_object(&parent);
+		if ((same && (move || !same_too)) || g_file_equal(f, dir)) continue;
+		char *path = g_file_get_path(f);
+		gboolean mv = move;
+		if (mv && move_near) mv = path && dest_ok && lstat(path, &sf) == 0 && sf.st_dev == sd.st_dev;
+		if (mv && !g_file_is_native(f)) mv = FALSE;   /* a picture from a web page */
+		fhi_op_add(op[mv], f, NULL);
+		g_free(path);
+	}
+	for (int i = 0; i < 2; i++) op_start(st, op[i], OP_NORMAL);
+	g_object_unref(dir);
+}
+
+static gboolean
+list_is_trash(State *st)
+{
+	char *dir = list_dir_path(st);
+	gboolean yes = fhi_trash_is_dir(dir);
+	g_free(dir);
+	return yes;
+}
+
+/* A yes/no question; `func` gets called with `data` if the answer is yes */
+typedef struct { State *st; GCallback func; gpointer data; GDestroyNotify free_data; } Ask;
+
+static void
+on_ask_answer(GtkDialog *dialog, int response, gpointer user_data)
+{
+	Ask *ask = user_data;
+	if (response == GTK_RESPONSE_YES) ((void (*)(State *, gpointer))ask->func)(ask->st, ask->data);
+	else if (ask->free_data) ask->free_data(ask->data);
+	g_free(ask);
+	gtk_window_destroy(GTK_WINDOW(dialog));
+}
+
+G_GNUC_BEGIN_IGNORE_DEPRECATIONS   /* GtkMessageDialog: its replacement needs GTK 4.10 */
+static void
+ask_first(State *st, const char *question, const char *yes, GCallback func, gpointer data, GDestroyNotify free_data)
+{
+	Ask *ask = g_new0(Ask, 1);
+	ask->st = st;
+	ask->func = func;
+	ask->data = data;
+	ask->free_data = free_data;
+	GtkWidget *d = gtk_message_dialog_new(GTK_WINDOW(st->window), GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+	    GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE, "%s", question);
+	gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(d), "This can't be undone.");
+	gtk_dialog_add_button(GTK_DIALOG(d), "Cancel", GTK_RESPONSE_CANCEL);
+	gtk_dialog_add_button(GTK_DIALOG(d), yes, GTK_RESPONSE_YES);
+	gtk_dialog_set_default_response(GTK_DIALOG(d), GTK_RESPONSE_CANCEL);
+	g_signal_connect(d, "response", G_CALLBACK(on_ask_answer), ask);
+	gtk_window_present(GTK_WINDOW(d));
+}
+G_GNUC_END_IGNORE_DEPRECATIONS
+
+static FhiOp *
+op_for_paths(FhiOpKind kind, GPtrArray *paths)
+{
+	FhiOp *op = fhi_op_new(kind, NULL);
+	for (guint i = 0; i < paths->len; i++) {
+		GFile *f = g_file_new_for_path(paths->pdata[i]);
+		fhi_op_add(op, f, NULL);
+		g_object_unref(f);
+	}
+	return op;
+}
+
+static void
+delete_for_good(State *st, gpointer paths)
+{
+	op_start(st, op_for_paths(FHI_OP_DELETE, paths), OP_NORMAL);
+	g_ptr_array_unref(paths);
+	marks_clear(st);
+}
+
+/* Delete: to the trash; files that are in the trash already: for good, after asking */
+static void
+trash_paths(State *st, GPtrArray *paths /* taken */)
+{
+	if (paths->len == 0) {
+		g_ptr_array_unref(paths);
+	} else if (list_is_trash(st)) {
+		char *q = g_strdup_printf("Delete %u item%s for good?", paths->len, paths->len == 1 ? "" : "s");
+		ask_first(st, q, "Delete", G_CALLBACK(delete_for_good), paths, (GDestroyNotify)g_ptr_array_unref);
+		g_free(q);
+	} else {
+		op_start(st, op_for_paths(FHI_OP_TRASH, paths), OP_NORMAL);
+		g_ptr_array_unref(paths);
+		marks_clear(st);
+	}
+}
+
+/* Back to where they were before they were trashed */
+static void
+restore_paths(State *st, GPtrArray *paths)
+{
+	FhiOp *op = fhi_op_new(FHI_OP_MOVE, NULL);
+	for (guint i = 0; i < paths->len; i++) {
+		char *origin = fhi_trash_origin(paths->pdata[i]);
+		if (origin == NULL) continue;
+		char *parent = g_path_get_dirname(origin);
+		g_mkdir_with_parents(parent, 0755);   /* its folder may be gone */
+		GFile *from = g_file_new_for_path(paths->pdata[i]);
+		GFile *to = g_file_new_for_path(origin);
+		fhi_op_add(op, from, to);
+		g_object_unref(from);
+		g_object_unref(to);
+		g_free(parent);
+		g_free(origin);
+	}
+	op_start(st, op, OP_RESTORE);
+	marks_clear(st);
+}
+
+static void
+empty_trash(State *st, gpointer dir)
+{
+	op_start(st, fhi_trash_empty_op(dir), OP_NORMAL);
+	g_free(dir);
+}
+
+/* ---- clipboard ---- */
+
+/* The way file managers tell each other "cut" from "copy": this type, and a first line saying which */
+#define CUT_MIME "x-special/gnome-copied-files"
+
+static void
+clipboard_put(State *st, GPtrArray *paths, gboolean cut)
+{
+	if (paths->len == 0) return;
+	GPtrArray *files = g_ptr_array_new_with_free_func(g_object_unref);
+	GString *text = g_string_new(cut ? "cut" : "copy");
+	for (guint i = 0; i < paths->len; i++) {
+		GFile *f = g_file_new_for_path(paths->pdata[i]);
+		char *uri = g_file_get_uri(f);
+		g_string_append_printf(text, "\n%s", uri);
+		g_free(uri);
+		g_ptr_array_add(files, f);
+	}
+	GdkFileList *list = gdk_file_list_new_from_array((GFile **)files->pdata, files->len);
+	GBytes *bytes = g_string_free_to_bytes(text);
+	GdkContentProvider *both[2] = {
+		gdk_content_provider_new_for_bytes(CUT_MIME, bytes),
+		gdk_content_provider_new_typed(GDK_TYPE_FILE_LIST, list),
+	};
+	GdkContentProvider *all = gdk_content_provider_new_union(both, 2);   /* takes both */
+	gdk_clipboard_set_content(gtk_widget_get_clipboard(st->window), all);
+	g_object_unref(all);
+	g_bytes_unref(bytes);
+	g_boxed_free(GDK_TYPE_FILE_LIST, list);
+	g_ptr_array_unref(files);
+
+	char *msg = g_strdup_printf("%s %u item%s", cut ? "Cut" : "Copied", paths->len, paths->len == 1 ? "" : "s");
+	show_status(st, msg);
+	g_free(msg);
+	marks_clear(st);
+}
+
+typedef struct { State *st; char *dest; } PasteJob;
+
+static void
+paste_job_free(PasteJob *job)
+{
+	g_free(job->dest);
+	g_free(job);
+}
+
+/* Save a picture (from a browser or a screenshot) as a new file */
+static void
+save_picture(State *st, GdkTexture *texture, const char *dest)
+{
+	char *path = g_build_filename(dest, "Picture.png", NULL);
+	for (int n = 2; g_file_test(path, G_FILE_TEST_EXISTS); n++) {
+		char *name = g_strdup_printf("Picture (%d).png", n);
+		g_free(path);
+		path = g_build_filename(dest, name, NULL);
+		g_free(name);
+	}
+	if (!gdk_texture_save_to_png(texture, path)) show_status(st, "The picture could not be saved");
+	g_free(path);
+}
+
+static void
+on_paste_value(GObject *clipboard, GAsyncResult *res, gpointer user_data)
+{
+	PasteJob *job = user_data;
+	const GValue *v = gdk_clipboard_read_value_finish(GDK_CLIPBOARD(clipboard), res, NULL);
+	if (v && G_VALUE_HOLDS(v, GDK_TYPE_FILE_LIST)) {
+		GSList *files = gdk_file_list_get_files(g_value_get_boxed(v));
+		transfer(job->st, files, job->dest, FALSE, TRUE, FALSE);
+		g_slist_free(files);
+	} else if (v && G_VALUE_HOLDS(v, GDK_TYPE_TEXTURE)) {
+		save_picture(job->st, g_value_get_object(v), job->dest);
+	}
+	paste_job_free(job);
+}
+
+static void
+on_paste_spliced(GObject *out, GAsyncResult *res, gpointer user_data)
+{
+	PasteJob *job = user_data;
+	if (g_output_stream_splice_finish(G_OUTPUT_STREAM(out), res, NULL) >= 0) {
+		GBytes *bytes = g_memory_output_stream_steal_as_bytes(G_MEMORY_OUTPUT_STREAM(out));
+		char *text = g_strndup(g_bytes_get_data(bytes, NULL), g_bytes_get_size(bytes));
+		char **lines = g_strsplit(text, "\n", -1);
+		gboolean cut = g_strcmp0(lines[0], "cut") == 0;
+		GSList *files = NULL;
+		for (guint i = 1; lines[0] && lines[i]; i++) {
+			g_strchomp(lines[i]);
+			if (lines[i][0]) files = g_slist_prepend(files, g_file_new_for_uri(lines[i]));
+		}
+		files = g_slist_reverse(files);
+		transfer(job->st, files, job->dest, cut, TRUE, FALSE);
+		if (cut) gdk_clipboard_set_content(gtk_widget_get_clipboard(job->st->window), NULL);   /* pasting twice makes no sense */
+		g_slist_free_full(files, g_object_unref);
+		g_strfreev(lines);
+		g_free(text);
+		g_bytes_unref(bytes);
+	}
+	g_object_unref(out);
+	paste_job_free(job);
+}
+
+static void
+on_paste_stream(GObject *clipboard, GAsyncResult *res, gpointer user_data)
+{
+	GInputStream *in = gdk_clipboard_read_finish(GDK_CLIPBOARD(clipboard), res, NULL, NULL);
+	if (in == NULL) {
+		paste_job_free(user_data);
+		return;
+	}
+	GOutputStream *out = g_memory_output_stream_new_resizable();
+	g_output_stream_splice_async(out, in, G_OUTPUT_STREAM_SPLICE_CLOSE_SOURCE | G_OUTPUT_STREAM_SPLICE_CLOSE_TARGET,
+	    G_PRIORITY_DEFAULT, NULL, on_paste_spliced, user_data);
+	g_object_unref(in);
+}
+
+static void
+clipboard_paste(State *st)
+{
+	char *dest = list_dir_path(st);
+	if (dest == NULL) return;
+	PasteJob *job = g_new0(PasteJob, 1);
+	job->st = st;
+	job->dest = dest;
+	GdkClipboard *cb = gtk_widget_get_clipboard(st->window);
+	GdkContentFormats *has = gdk_clipboard_get_formats(cb);
+	if (gdk_content_formats_contain_mime_type(has, CUT_MIME)) {
+		static const char *mimes[] = { CUT_MIME, NULL };
+		gdk_clipboard_read_async(cb, mimes, G_PRIORITY_DEFAULT, NULL, on_paste_stream, job);
+	} else if (gdk_content_formats_contain_gtype(has, GDK_TYPE_FILE_LIST) ||
+	           gdk_content_formats_contain_mime_type(has, "text/uri-list")) {
+		gdk_clipboard_read_value_async(cb, GDK_TYPE_FILE_LIST, G_PRIORITY_DEFAULT, NULL, on_paste_value, job);
+	} else if (gdk_content_formats_contain_mime_type(has, "image/png")) {
+		gdk_clipboard_read_value_async(cb, GDK_TYPE_TEXTURE, G_PRIORITY_DEFAULT, NULL, on_paste_value, job);
+	} else {
+		show_status(st, "There are no files to paste");
+		paste_job_free(job);
+	}
+}
+
+/* ---- rename, new folder ---- */
+
+typedef struct { State *st; GtkWidget *window, *entry; char *path; gboolean new_folder; } NameJob;
+
+static void
+on_name_ok(GtkWidget *w, gpointer user_data)
+{
+	NameJob *job = user_data;
+	State *st = job->st;
+	const char *name = gtk_editable_get_text(GTK_EDITABLE(job->entry));
+	GError *error = NULL;
+	if (name[0] == '\0' || strchr(name, '/') || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+		show_status(st, "That is not a possible name");
+		return;
+	}
+	char *dir = job->new_folder ? g_strdup(job->path) : g_path_get_dirname(job->path);
+	char *to_path = g_build_filename(dir, name, NULL);
+	GFile *from = g_file_new_for_path(job->path), *to = g_file_new_for_path(to_path);
+	if (job->new_folder) {
+		g_file_make_directory(to, NULL, &error);
+	} else if (strcmp(job->path, to_path) != 0 && g_file_move(from, to, G_FILE_COPY_NOFOLLOW_SYMLINKS, NULL, NULL, NULL, &error)) {
+		GPtrArray *items = fhi_op_items_new();
+		fhi_op_items_add(items, from, to);
+		undo_push(st, FHI_OP_MOVE, items);
+	}
+	if (error) {
+		show_status(st, error->message);
+		g_clear_error(&error);
+	} else {
+		FhiShow show = { dir, g_ptr_array_new(), NULL };   /* keep it highlighted */
+		g_ptr_array_add(show.names, (char *)name);
+		char *list = list_dir_path(st);
+		if (same_dir(list, dir)) pick_files(st, &show);
+		g_free(list);
+		g_ptr_array_unref(show.names);
+		peek_rescan(st);
+	}
+	g_object_unref(from);
+	g_object_unref(to);
+	g_free(to_path);
+	g_free(dir);
+	gtk_window_destroy(GTK_WINDOW(job->window));   /* frees job */
+}
+
+static void
+name_job_free(gpointer p, GClosure *closure)
+{
+	NameJob *job = p;
+	g_free(job->path);
+	g_free(job);
+}
+
+static gboolean
+on_name_key(GtkEventControllerKey *keys, guint keyval, guint code, GdkModifierType mods, gpointer window)
+{
+	if (keyval != GDK_KEY_Escape) return FALSE;
+	gtk_window_destroy(GTK_WINDOW(window));
+	return TRUE;
+}
+
+/* Ask for a name: to rename `path`, or for a new folder in `path` */
+static void
+ask_name(State *st, const char *path, gboolean new_folder)
+{
+	NameJob *job = g_new0(NameJob, 1);
+	job->st = st;
+	job->path = g_strdup(path);
+	job->new_folder = new_folder;
+	job->window = gtk_window_new();
+	gtk_window_set_title(GTK_WINDOW(job->window), new_folder ? "New folder" : "Rename");
+	gtk_window_set_transient_for(GTK_WINDOW(job->window), GTK_WINDOW(st->window));
+	gtk_window_set_modal(GTK_WINDOW(job->window), TRUE);
+	gtk_window_set_resizable(GTK_WINDOW(job->window), FALSE);
+	job->entry = gtk_entry_new();
+	gtk_editable_set_width_chars(GTK_EDITABLE(job->entry), 36);
+	char *base = new_folder ? g_strdup("New folder") : g_path_get_basename(path);
+	gtk_editable_set_text(GTK_EDITABLE(job->entry), base);
+	GtkWidget *ok = gtk_button_new_with_label(new_folder ? "Create" : "Rename");
+	gtk_widget_add_css_class(ok, "suggested-action");
+	GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+	gtk_widget_set_margin_start(box, 12);
+	gtk_widget_set_margin_end(box, 12);
+	gtk_widget_set_margin_top(box, 12);
+	gtk_widget_set_margin_bottom(box, 12);
+	gtk_box_append(GTK_BOX(box), job->entry);
+	gtk_box_append(GTK_BOX(box), ok);
+	gtk_window_set_child(GTK_WINDOW(job->window), box);
+
+	GtkEventController *keys = gtk_event_controller_key_new();
+	gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
+	g_signal_connect(keys, "key-pressed", G_CALLBACK(on_name_key), job->window);
+	gtk_widget_add_controller(job->window, keys);
+	g_signal_connect(ok, "clicked", G_CALLBACK(on_name_ok), job);
+	g_signal_connect_data(job->entry, "activate", G_CALLBACK(on_name_ok), job, name_job_free, 0);
+	gtk_window_present(GTK_WINDOW(job->window));
+	gtk_widget_grab_focus(job->entry);
+	/* select the name without its extension, which one rarely wants to change */
+	char *dot = strrchr(base, '.');
+	if (!new_folder && dot && dot != base && !g_file_test(path, G_FILE_TEST_IS_DIR))
+		gtk_editable_select_region(GTK_EDITABLE(job->entry), 0, (int)g_utf8_strlen(base, dot - base));
+	g_free(base);
+}
+
+static void
+new_folder(State *st)
+{
+	char *dir = list_dir_path(st);
+	if (dir) ask_name(st, dir, TRUE);
+	g_free(dir);
+}
+
+/* F2: the highlighted file */
+static void
+rename_selected(State *st)
+{
+	GFileInfo *info = gtk_single_selection_get_selected_item(st->selection);   /* not ours */
+	char *path = info ? row_path(info) : NULL;
+	if (path) ask_name(st, path, FALSE);
+	g_free(path);
+}
+
+/* The file manager keys in the list. TRUE: handled */
+static gboolean
+files_key(State *st, guint keyval, GdkModifierType mods)
+{
+	GPtrArray *paths;
+	switch (gdk_keyval_to_lower(keyval)) {
+	case GDK_KEY_c:
+	case GDK_KEY_x:
+		if (mods != GDK_CONTROL_MASK) return FALSE;
+		paths = chosen_paths(st);
+		clipboard_put(st, paths, gdk_keyval_to_lower(keyval) == GDK_KEY_x);
+		g_ptr_array_unref(paths);
+		return TRUE;
+	case GDK_KEY_v:
+		if (mods != GDK_CONTROL_MASK) return FALSE;
+		clipboard_paste(st);
+		return TRUE;
+	case GDK_KEY_z:
+		if (mods != GDK_CONTROL_MASK) return FALSE;
+		undo_last(st);
+		return TRUE;
+	case GDK_KEY_n:
+		if (mods != (GDK_CONTROL_MASK | GDK_SHIFT_MASK)) return FALSE;
+		new_folder(st);
+		return TRUE;
+	case GDK_KEY_F2:
+		if (mods != 0) return FALSE;
+		rename_selected(st);
+		return TRUE;
+	case GDK_KEY_Delete:
+	case GDK_KEY_KP_Delete:
+		if (mods != 0) return FALSE;
+		trash_paths(st, chosen_paths(st));
+		return TRUE;
+	}
+	return FALSE;
+}
+
+/* ---- files dropped on FHI ---- */
+
+/* The row (its box, see setup_item) at x, y of `widget`; NULL if there is none */
+static GtkWidget *
+row_at(State *st, GtkWidget *widget, double x, double y)
+{
+	GtkWidget *w = gtk_widget_pick(widget, x, y, GTK_PICK_DEFAULT);
+	for (; w != NULL && w != widget; w = gtk_widget_get_parent(w)) {
+		if (g_hash_table_contains(st->bound_rows, w)) return w;
+		GtkWidget *child = gtk_widget_get_first_child(w);   /* the space around the box */
+		if (child && w != st->list_view && g_hash_table_contains(st->bound_rows, child)) return child;
+	}
+	return NULL;
+}
+
+/* Path of the folder a row stands for (borrowed), NULL if it is not a folder */
+static const char *
+row_folder(GtkWidget *box)
+{
+	const char *path = box ? g_object_get_data(G_OBJECT(box), "fhi-path") : NULL;
+	return path && g_file_test(path, G_FILE_TEST_IS_DIR) ? path : NULL;
+}
+
+static void
+drop_row_set(State *st, GtkWidget *box)
+{
+	if (st->drop_row == box) return;
+	/* rows are reused: the old one may be gone, but then it is not in bound_rows either */
+	if (st->drop_row && g_hash_table_contains(st->bound_rows, st->drop_row))
+		gtk_widget_remove_css_class(st->drop_row, "fhi-drop");
+	st->drop_row = box;
+	if (box) gtk_widget_add_css_class(box, "fhi-drop");
+}
+
+/* Move if the other side allows it and Ctrl is not held, else copy */
+static gboolean
+drop_wants_move(GtkDropTarget *target)
+{
+	GdkDrop *drop = gtk_drop_target_get_current_drop(target);
+	if (drop == NULL || !(gdk_drop_get_actions(drop) & GDK_ACTION_MOVE)) return FALSE;
+	return !(gdk_device_get_modifier_state(gdk_drop_get_device(drop)) & GDK_CONTROL_MASK);
+}
+
+static GdkDragAction
+on_list_drop_motion(GtkDropTarget *target, double x, double y, gpointer user_data)
+{
+	State *st = user_data;
+	GtkWidget *box = row_at(st, gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(target)), x, y);
+	drop_row_set(st, row_folder(box) ? box : NULL);
+	return drop_wants_move(target) ? GDK_ACTION_MOVE : GDK_ACTION_COPY;
+}
+
+static void
+on_list_drop_leave(GtkDropTarget *target, gpointer user_data)
+{
+	drop_row_set(user_data, NULL);
+}
+
+/* On a folder in the list: into it. Anywhere else: into the folder the list shows. */
+static gboolean
+on_list_drop(GtkDropTarget *target, const GValue *value, double x, double y, gpointer user_data)
+{
+	State *st = user_data;
+	GtkWidget *box = row_at(st, gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(target)), x, y);
+	char *dest = g_strdup(row_folder(box));
+	if (dest == NULL) dest = list_dir_path(st);
+	drop_row_set(st, NULL);
+	if (dest == NULL) return FALSE;
+	if (G_VALUE_HOLDS(value, GDK_TYPE_FILE_LIST)) {
+		GSList *files = gdk_file_list_get_files(g_value_get_boxed(value));
+		transfer(st, files, dest, drop_wants_move(target), FALSE, TRUE);
+		g_slist_free(files);
+	} else if (G_VALUE_HOLDS(value, GDK_TYPE_TEXTURE))
+		save_picture(st, g_value_get_object(value), dest);
+	g_free(dest);
+	return TRUE;
+}
+
+/* On the terminal: type the paths, like Shift+Enter does */
+static gboolean
+on_terminal_drop(GtkDropTarget *target, const GValue *value, double x, double y, gpointer user_data)
+{
+	if (!G_VALUE_HOLDS(value, GDK_TYPE_FILE_LIST)) return FALSE;
+	GPtrArray *paths = g_ptr_array_new_with_free_func(g_free);
+	GSList *files = gdk_file_list_get_files(g_value_get_boxed(value));
+	for (GSList *l = files; l; l = l->next) {
+		char *path = g_file_get_path(l->data);
+		if (path) g_ptr_array_add(paths, path);
+	}
+	g_slist_free(files);
+	paste_paths(user_data, paths);
+	return TRUE;
+}
+
+static GtkEventController *
+files_drop_target(State *st, GCallback on_drop, gboolean list)
+{
+	GtkDropTarget *t = gtk_drop_target_new(G_TYPE_INVALID, list ? GDK_ACTION_COPY | GDK_ACTION_MOVE : GDK_ACTION_COPY);
+	GType types[] = { GDK_TYPE_FILE_LIST, GDK_TYPE_TEXTURE };   /* a file if there is one, else the picture itself */
+	gtk_drop_target_set_gtypes(t, types, list ? 2 : 1);
+	g_signal_connect(t, "drop", on_drop, st);
+	if (list) {
+		g_signal_connect(t, "enter", G_CALLBACK(on_list_drop_motion), st);
+		g_signal_connect(t, "motion", G_CALLBACK(on_list_drop_motion), st);
+		g_signal_connect(t, "leave", G_CALLBACK(on_list_drop_leave), st);
+	}
+	return GTK_EVENT_CONTROLLER(t);
+}
+
+/* ---- right-click menu ---- */
+
+typedef enum { DO_OPEN, DO_OPEN_WITH, DO_TAB, DO_CUT, DO_COPY, DO_PASTE, DO_RENAME, DO_NEW_FOLDER,
+               DO_TRASH, DO_RESTORE, DO_EMPTY } MenuAction;
+
+typedef struct { State *st; GtkWidget *popover; GPtrArray *paths; } FileMenu;
+
+G_GNUC_BEGIN_IGNORE_DEPRECATIONS   /* GtkAppChooserDialog has no replacement */
+static void
+on_app_chosen(GtkDialog *dialog, int response, gpointer file)
+{
+	GAppInfo *app = response == GTK_RESPONSE_OK ? gtk_app_chooser_get_app_info(GTK_APP_CHOOSER(dialog)) : NULL;
+	if (app) {
+		GList one = { file, NULL, NULL };
+		GError *error = NULL;
+		if (!g_app_info_launch(app, &one, NULL, &error)) {
+			g_printerr("could not start %s: %s\n", g_app_info_get_name(app), error->message);
+			g_clear_error(&error);
+		}
+		g_object_unref(app);
+	}
+	g_object_unref(file);
+	gtk_window_destroy(GTK_WINDOW(dialog));
+}
+
+static void
+open_with(State *st, const char *path)
+{
+	GFile *f = g_file_new_for_path(path);
+	GtkWidget *d = gtk_app_chooser_dialog_new(GTK_WINDOW(st->window), GTK_DIALOG_MODAL, f);
+	g_signal_connect(d, "response", G_CALLBACK(on_app_chosen), f);   /* f is freed there */
+	gtk_window_present(GTK_WINDOW(d));
+}
+G_GNUC_END_IGNORE_DEPRECATIONS
+
+static void
+on_file_menu_item(GtkButton *button, gpointer user_data)
+{
+	FileMenu *m = user_data;
+	State *st = m->st;
+	MenuAction what = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "what"));
+	GPtrArray *paths = g_ptr_array_ref(m->paths);
+	const char *first = paths->len ? paths->pdata[0] : NULL;
+	gtk_popover_popdown(GTK_POPOVER(m->popover));
+
+	char *dir = list_dir_path(st);
+	switch (what) {
+	case DO_OPEN:
+		on_row_activated(NULL, gtk_single_selection_get_selected(st->selection), st);
+		break;
+	case DO_OPEN_WITH:
+		open_with(st, first);
+		break;
+	case DO_TAB:
+		tab_new(st, first, TRUE, NULL);
+		break;
+	case DO_CUT:
+	case DO_COPY:
+		clipboard_put(st, paths, what == DO_CUT);
+		break;
+	case DO_PASTE:
+		clipboard_paste(st);
+		break;
+	case DO_RENAME:
+		ask_name(st, first, FALSE);
+		break;
+	case DO_NEW_FOLDER:
+		new_folder(st);
+		break;
+	case DO_TRASH:
+		trash_paths(st, g_ptr_array_ref(paths));
+		break;
+	case DO_RESTORE:
+		restore_paths(st, paths);
+		break;
+	case DO_EMPTY:
+		ask_first(st, "Empty the trash?", "Empty", G_CALLBACK(empty_trash), g_strdup(dir), g_free);
+		break;
+	}
+	g_free(dir);
+	g_ptr_array_unref(paths);
+}
+
+static void
+file_menu_item(FileMenu *m, GtkWidget *box, const char *text, MenuAction what)
+{
+	GtkWidget *label = gtk_label_new(text);
+	gtk_label_set_xalign(GTK_LABEL(label), 0);
+	GtkWidget *button = gtk_button_new();
+	gtk_button_set_child(GTK_BUTTON(button), label);
+	gtk_button_set_has_frame(GTK_BUTTON(button), FALSE);
+	g_object_set_data(G_OBJECT(button), "what", GINT_TO_POINTER(what));
+	g_signal_connect(button, "clicked", G_CALLBACK(on_file_menu_item), m);
+	gtk_box_append(GTK_BOX(box), button);
+}
+
+static gboolean
+file_menu_free(gpointer p)
+{
+	FileMenu *m = p;
+	gtk_widget_unparent(m->popover);
+	g_ptr_array_unref(m->paths);
+	g_free(m);
+	return G_SOURCE_REMOVE;
+}
+
+static void
+on_file_menu_closed(GtkPopover *popover, gpointer user_data)
+{
+	g_idle_add(file_menu_free, user_data);   /* not from inside its own signal */
+}
+
+static void
+on_list_right_click(GtkGestureClick *gesture, int n_press, double x, double y, gpointer user_data)
+{
+	State *st = user_data;
+	GtkWidget *scroller = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(gesture));
+	GtkWidget *box = row_at(st, scroller, x, y);
+	const char *path = box ? g_object_get_data(G_OBJECT(box), "fhi-path") : NULL;
+	FileMenu *m = g_new0(FileMenu, 1);
+	m->st = st;
+	gtk_widget_grab_focus(st->list_view);
+
+	if (path) {
+		/* highlight the row; a marked one stands for all marked files */
+		GFileInfo *info = g_object_get_data(G_OBJECT(box), "fhi-info");
+		guint n = g_list_model_get_n_items(G_LIST_MODEL(st->selection));
+		for (guint i = 0; i < n; i++) {
+			gpointer it = g_list_model_get_item(G_LIST_MODEL(st->selection), i);
+			g_object_unref(it);   /* the model keeps it alive */
+			if (it == info) {
+				select_row(st, i);
+				break;
+			}
+		}
+		if (g_hash_table_contains(st->marked, path)) {
+			m->paths = marked_paths(st);
+		} else {
+			m->paths = g_ptr_array_new_with_free_func(g_free);
+			g_ptr_array_add(m->paths, g_strdup(path));
+		}
+	} else {
+		m->paths = g_ptr_array_new_with_free_func(g_free);
+	}
+
+	GtkWidget *items = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+	gboolean one = m->paths->len == 1, trash = list_is_trash(st);
+	gboolean folder = one && g_file_test(m->paths->pdata[0], G_FILE_TEST_IS_DIR);
+	if (one) file_menu_item(m, items, "Open", DO_OPEN);
+	if (folder) file_menu_item(m, items, "Open in new tab", DO_TAB);
+	if (one && !folder) file_menu_item(m, items, "Open with…", DO_OPEN_WITH);
+	if (m->paths->len > 0) {
+		if (trash) file_menu_item(m, items, "Restore", DO_RESTORE);
+		file_menu_item(m, items, "Cut", DO_CUT);
+		file_menu_item(m, items, "Copy", DO_COPY);
+	}
+	if (!trash) file_menu_item(m, items, "Paste", DO_PASTE);
+	if (one && !trash) file_menu_item(m, items, "Rename…", DO_RENAME);
+	if (m->paths->len == 0 && !trash) file_menu_item(m, items, "New folder…", DO_NEW_FOLDER);
+	if (m->paths->len > 0) file_menu_item(m, items, trash ? "Delete for good…" : "Move to trash", DO_TRASH);
+	if (trash) file_menu_item(m, items, "Empty trash…", DO_EMPTY);
+
+	/* hangs on the panel's box: a list view does not place pop-ups of its own */
+	m->popover = gtk_popover_new();
+	gtk_popover_set_child(GTK_POPOVER(m->popover), items);
+	gtk_popover_set_has_arrow(GTK_POPOVER(m->popover), FALSE);
+	gtk_popover_set_position(GTK_POPOVER(m->popover), GTK_POS_BOTTOM);
+	gtk_widget_set_halign(m->popover, GTK_ALIGN_START);
+	gtk_widget_set_parent(m->popover, st->left_panel);
+	double px, py;
+	gtk_widget_translate_coordinates(scroller, st->left_panel, x, y, &px, &py);
+	gtk_popover_set_pointing_to(GTK_POPOVER(m->popover), &(GdkRectangle){ (int)px, (int)py, 1, 1 });
+	g_signal_connect(m->popover, "closed", G_CALLBACK(on_file_menu_closed), m);
+	gtk_popover_popup(GTK_POPOVER(m->popover));
+}
+
+/* ---- Places: the page of the menu with folders, drives, phones and shares ---- */
+
+static void places_refresh(State *st);
+
+static void
+on_place(GtkButton *button, gpointer user_data)
+{
+	State *st = user_data;
+	const char *path = g_object_get_data(G_OBJECT(button), "path");
+	menu_set_open(st, FALSE);
+	if (!g_file_test(path, G_FILE_TEST_IS_DIR)) {
+		show_status(st, "That folder doesn't exist");
+	} else if (shell_is_foreground(st)) {
+		char *quoted = shell_quote_typed(path);
+		char *text = g_strdup_printf("cd -- %s\r", quoted);
+		run_in_shell(st, text);
+		g_free(text);
+		g_free(quoted);
+	} else {
+		show_folder_path(st, path);   /* vim or so is in this tab */
+	}
+}
+
+static void
+show_mount(State *st, GMount *mount)
+{
+	GFile *root = g_mount_get_default_location(mount);
+	char *path = g_file_get_path(root);
+	if (path) show_folder_path(st, path);
+	else show_status(st, "It has no folder here (is gvfs-fuse installed?)");
+	g_free(path);
+	g_object_unref(root);
+}
+
+static void
+on_mount_clicked(GtkButton *button, gpointer user_data)
+{
+	show_mount(user_data, g_object_get_data(G_OBJECT(button), "mount"));
+}
+
+static void
+on_volume_mounted(GObject *volume, GAsyncResult *res, gpointer user_data)
+{
+	State *st = user_data;
+	GError *error = NULL;
+	if (!g_volume_mount_finish(G_VOLUME(volume), res, &error)) {
+		if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_FAILED_HANDLED)) show_status(st, error->message);
+		g_clear_error(&error);
+		return;
+	}
+	GMount *mount = g_volume_get_mount(G_VOLUME(volume));
+	if (mount) show_mount(st, mount);
+	g_clear_object(&mount);
+}
+
+static void
+on_volume_clicked(GtkButton *button, gpointer user_data)
+{
+	State *st = user_data;
+	GVolume *volume = g_object_get_data(G_OBJECT(button), "volume");
+	show_status(st, "Mounting…");
+	GMountOperation *ask = gtk_mount_operation_new(GTK_WINDOW(st->window));
+	g_volume_mount(volume, G_MOUNT_MOUNT_NONE, ask, NULL, on_volume_mounted, st);
+	g_object_unref(ask);
+}
+
+static void
+on_ejected(GObject *mount, GAsyncResult *res, gpointer user_data)
+{
+	State *st = user_data;
+	GError *error = NULL;
+	if (g_mount_can_eject(G_MOUNT(mount))) g_mount_eject_with_operation_finish(G_MOUNT(mount), res, &error);
+	else g_mount_unmount_with_operation_finish(G_MOUNT(mount), res, &error);
+	if (error && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_FAILED_HANDLED)) show_status(st, error->message);
+	else if (error == NULL) show_status(st, "It can be unplugged now");
+	g_clear_error(&error);
+}
+
+static void
+on_eject_clicked(GtkButton *button, gpointer user_data)
+{
+	State *st = user_data;
+	GMount *mount = g_object_get_data(G_OBJECT(button), "mount");
+	GMountOperation *ask = gtk_mount_operation_new(GTK_WINDOW(st->window));
+	if (g_mount_can_eject(mount)) g_mount_eject_with_operation(mount, G_MOUNT_UNMOUNT_NONE, ask, NULL, on_ejected, st);
+	else g_mount_unmount_with_operation(mount, G_MOUNT_UNMOUNT_NONE, ask, NULL, on_ejected, st);
+	g_object_unref(ask);
+}
+
+/* A row of the page: returns its button. `mount`: gets an eject button too. */
+static GtkWidget *
+place_row(State *st, const char *text, GMount *mount)
+{
+	GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+	GtkWidget *label = gtk_label_new(text);
+	gtk_label_set_xalign(GTK_LABEL(label), 0);
+	gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
+	GtkWidget *button = gtk_button_new();
+	gtk_button_set_child(GTK_BUTTON(button), label);
+	gtk_button_set_has_frame(GTK_BUTTON(button), FALSE);
+	gtk_widget_set_hexpand(button, TRUE);
+	gtk_box_append(GTK_BOX(row), button);
+	if (mount && (g_mount_can_eject(mount) || g_mount_can_unmount(mount))) {
+		GtkWidget *eject = gtk_button_new_from_icon_name("media-eject-symbolic");
+		gtk_button_set_has_frame(GTK_BUTTON(eject), FALSE);
+		gtk_widget_set_tooltip_text(eject, "Eject");
+		g_object_set_data_full(G_OBJECT(eject), "mount", g_object_ref(mount), g_object_unref);
+		g_signal_connect(eject, "clicked", G_CALLBACK(on_eject_clicked), st);
+		gtk_box_append(GTK_BOX(row), eject);
+	}
+	gtk_box_append(GTK_BOX(st->places_box), row);
+	return button;
+}
+
+static void
+place_folder(State *st, const char *text, const char *path)
+{
+	GtkWidget *b = place_row(st, text, NULL);
+	g_object_set_data_full(G_OBJECT(b), "path", g_strdup(path), g_free);
+	g_signal_connect(b, "clicked", G_CALLBACK(on_place), st);
+}
+
+static void
+place_mount(State *st, GMount *mount)
+{
+	char *name = g_mount_get_name(mount);
+	GtkWidget *b = place_row(st, name, mount);
+	g_object_set_data_full(G_OBJECT(b), "mount", g_object_ref(mount), g_object_unref);
+	g_signal_connect(b, "clicked", G_CALLBACK(on_mount_clicked), st);
+	g_free(name);
+}
+
+static void
+places_refresh(State *st)
+{
+	if (st->volumes == NULL) {   /* asking for the drives takes a moment, so not at startup */
+		st->volumes = g_volume_monitor_get();
+		static const char *const changes[] = { "mount-added", "mount-removed", "volume-added", "volume-removed" };
+		for (guint i = 0; i < G_N_ELEMENTS(changes); i++)
+			g_signal_connect_swapped(st->volumes, changes[i], G_CALLBACK(places_refresh), st);
+	}
+	GtkWidget *old;
+	while ((old = gtk_widget_get_first_child(st->places_box)) != NULL) gtk_box_remove(GTK_BOX(st->places_box), old);
+
+	place_folder(st, "Home", g_get_home_dir());
+	static const GUserDirectory dirs[] = { G_USER_DIRECTORY_DESKTOP, G_USER_DIRECTORY_DOCUMENTS, G_USER_DIRECTORY_DOWNLOAD,
+	                                       G_USER_DIRECTORY_MUSIC, G_USER_DIRECTORY_PICTURES, G_USER_DIRECTORY_VIDEOS };
+	for (guint i = 0; i < G_N_ELEMENTS(dirs); i++) {
+		const char *path = g_get_user_special_dir(dirs[i]);
+		if (path == NULL || strcmp(path, g_get_home_dir()) == 0 || !g_file_test(path, G_FILE_TEST_IS_DIR)) continue;
+		char *name = g_path_get_basename(path);
+		place_folder(st, name, path);
+		g_free(name);
+	}
+	char *trash = g_build_filename(g_get_user_data_dir(), "Trash", "files", NULL);
+	if (g_file_test(trash, G_FILE_TEST_IS_DIR)) place_folder(st, "Trash", trash);   /* made by the first thing trashed */
+	g_free(trash);
+
+	gtk_box_append(GTK_BOX(st->places_box), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+	GList *volumes = g_volume_monitor_get_volumes(st->volumes);
+	for (GList *l = volumes; l; l = l->next) {
+		GMount *mount = g_volume_get_mount(l->data);
+		if (mount) {
+			place_mount(st, mount);
+			g_object_unref(mount);
+		} else if (g_volume_can_mount(l->data)) {   /* plugged in, not mounted yet */
+			char *name = g_volume_get_name(l->data);
+			GtkWidget *b = place_row(st, name, NULL);
+			g_object_set_data_full(G_OBJECT(b), "volume", g_object_ref(l->data), g_object_unref);
+			g_signal_connect(b, "clicked", G_CALLBACK(on_volume_clicked), st);
+			g_free(name);
+		}
+	}
+	g_list_free_full(volumes, g_object_unref);
+	GList *mounts = g_volume_monitor_get_mounts(st->volumes);   /* network shares */
+	for (GList *l = mounts; l; l = l->next) {
+		GVolume *volume = g_mount_get_volume(l->data);
+		if (volume == NULL && !g_mount_is_shadowed(l->data)) place_mount(st, l->data);
+		g_clear_object(&volume);
+	}
+	g_list_free_full(mounts, g_object_unref);
+}
+
+static void
+on_server_entered(GtkEntry *entry, gpointer user_data)
+{
+	State *st = user_data;
+	const char *text = gtk_editable_get_text(GTK_EDITABLE(entry));
+	if (strstr(text, "://") == NULL) return;
+	GFile *f = g_file_new_for_uri(text);
+	menu_set_open(st, FALSE);
+	char *path = g_file_get_path(f);   /* connected already? */
+	if (path && g_file_test(path, G_FILE_TEST_IS_DIR)) show_folder_path(st, path);
+	else show_remote(st, f);
+	g_free(path);
+	g_object_unref(f);
+}
+
+
 static void sort_cycle(State *st, int step);
 static void sort_toggle_reverse(State *st);
 static void filter_begin(State *st, const char *chars);
@@ -2101,6 +3609,14 @@ on_key_pressed(GtkEventControllerKey *controller, guint keyval, guint keycode,
 		marks_clear(st);
 		return TRUE;
 	}
+	/* Enter: the highlighted row, which is what you see, whatever row GTK thinks has the focus */
+	if (in_list && modifiers == 0 && (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter)) {
+		guint pos = gtk_single_selection_get_selected(st->selection);
+		if (pos != GTK_INVALID_LIST_POSITION) on_row_activated(NULL, pos, st);
+		return TRUE;
+	}
+	/* Files: copy, cut, paste, trash, undo, rename, new folder */
+	if (in_list && files_key(st, keyval, modifiers)) return TRUE;
 	/* Right / Left in the file list: open / close a folder in place ("peek") */
 	if (in_list && modifiers == 0 && (keyval == GDK_KEY_Right || keyval == GDK_KEY_Left)) {
 		peek_key(st, keyval == GDK_KEY_Right);
@@ -2483,7 +3999,11 @@ update_info(State *st)
 	GFileInfo *sel = st->selection ? gtk_single_selection_get_selected_item(st->selection) : NULL;
 	GFile *file = sel ? G_FILE(g_file_info_get_attribute_object(sel, "standard::file")) : NULL;
 
-	if (file == NULL) {
+	if (sel && g_file_info_has_attribute(sel, "fhi::archive")) {
+		char *name = g_path_get_basename(g_file_info_get_attribute_string(sel, "fhi::archive"));
+		g_string_printf(out, "In %s", name);
+		g_free(name);
+	} else if (file == NULL) {
 		g_string_assign(out, "No file selected");
 	} else if (g_file_info_get_attribute_boolean(sel, "fhi::ghost")) {
 		g_string_assign(out, "Does not exist yet");
@@ -2546,6 +4066,7 @@ hidden_filter_func(gpointer item, gpointer user_data)
 	State *st = user_data;
 	const char *name = g_file_info_get_name(G_FILE_INFO(item));
 	if (name == NULL) return TRUE;
+	if (st->pick_names && g_hash_table_contains(st->pick_names, name)) return TRUE;   /* another program asked for it */
 	if (!st->cfg.show_hidden && name[0] == '.') return FALSE;
 	return fhi_filter_matches(st->filter, name);
 }
@@ -2647,7 +4168,10 @@ apply_theme(State *st)
 	    ".fhi-llm-mod { background: alpha(%s, 0.45); }"
 	    ".fhi-marked { box-shadow: inset 4px 0 0 currentColor; background-image: linear-gradient(alpha(currentColor, 0.14), alpha(currentColor, 0.14)); }"
 	    ".fhi-marked label { font-weight: bold; }"
+	    ".fhi-status { font-size: 8pt; padding: 4px 8px; }"
+	    ".fhi-drop { outline: 2px solid @theme_selected_bg_color; outline-offset: -2px; }"
 	    ".fhi-marklabel { font-size: 8pt; font-weight: bold; padding: 4px 8px; }"
+	    ".fhi-inarchive label { opacity: 0.7; }"
 	    ".fhi-ghost label { font-style: italic; }"
 	    ".fhi-icon   { font-family: '" FHI_ICON_FONT "'; min-width: 1.4em; }"
 	    ".fhi-info   { font-size: %dpt; padding: 4px 8px; opacity: 0.85; }"
@@ -3361,7 +4885,8 @@ build_cheat_page(State *st, GtkWidget *stack)
 		{ "Shift + →", "Move to the terminal" },
 		{ "↑  ↓", "Move through the files (file list)" },
 		{ "Enter", "Open the file, or cd into the folder; your typed command is kept. In vim / nano a text file is opened there instead, after saving the current one (file list)" },
-		{ "→ / ←", "Open / close the highlighted folder in place (file list)" },
+		{ "→ / ←", "Open / close the highlighted folder or archive in place (file list)" },
+		{ "Enter on an archive", "Types the command that extracts it; add the destination and press Enter" },
 		{ "Backspace", "Go up one folder (cd ..) (file list)" },
 		{ "Space", "Mark / unmark the file (file list). Shift + Enter then pastes all marked files, and dragging one drags them all. Ctrl + A marks everything shown, Esc clears the marks (they also clear after a paste or drop)" },
 		{ "Shift + Enter", "Paste the file's path into the terminal: quoted for the shell, plain in vim / nano, a string in python, @file for AI assistants (file list)" },
@@ -3369,7 +4894,13 @@ build_cheat_page(State *st, GtkWidget *stack)
 		{ "Ctrl + Shift + T / W", "New tab / close the tab (its shell ends)" },
 		{ "Ctrl + PageUp / PageDown", "Previous / next tab (also Ctrl + Tab)" },
 		{ "Double click", "Same as Enter" },
-		{ "Drag a file", "Drop it into a browser, Discord, a file manager... (copies it)" },
+		{ "Drag a file", "Drop it into a browser, Discord, a file manager... On a folder in the list it is moved (hold Ctrl to copy); other programs' files can be dropped on the list or the terminal too" },
+		{ "Ctrl + C / X / V", "Copy / cut / paste files, also to and from other programs (file list)" },
+		{ "Delete", "Move to the trash; in the trash: delete for good (file list)" },
+		{ "Ctrl + Z", "Undo the last move, copy, rename or trash (file list)" },
+		{ "F2", "Rename (file list)" },
+		{ "Ctrl + Shift + N", "New folder (file list)" },
+		{ "Right click", "Menu with all of these (file list)" },
 		{ "Shift + ↑ / ↓", "Next / previous sort mode (file list)" },
 		{ "Ctrl + R", "Reverse the sort order (file list)" },
 		{ "Just type", "Filter the list with shell patterns: *.png  {a,b}*  !*.o  (file list)" },
@@ -3600,6 +5131,21 @@ build_menu_button(State *st)
 	return button;
 }
 
+/* The Places page; its contents come from places_refresh() */
+static GtkWidget *
+build_places_page(State *st, GtkWidget *stack)
+{
+	GtkWidget *page = sub_page(stack, "Places");
+	st->places_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+	gtk_box_append(GTK_BOX(page), st->places_box);
+	gtk_box_append(GTK_BOX(page), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+	st->server_entry = gtk_entry_new();
+	gtk_entry_set_placeholder_text(GTK_ENTRY(st->server_entry), "smb://server/share  or  sftp://host");
+	g_signal_connect(st->server_entry, "activate", G_CALLBACK(on_server_entered), st);
+	gtk_box_append(GTK_BOX(page), st->server_entry);
+	return page;
+}
+
 static GtkWidget *
 build_menu_layer(State *st)
 {
@@ -3609,9 +5155,11 @@ build_menu_layer(State *st)
 	st->menu_stack = stack;
 
 	GtkWidget *main_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
-	GtkWidget *first = nav_button(stack, "Theme", "theme", TRUE);
+	GtkWidget *first = nav_button(stack, "Places", "places", TRUE);
 	st->menu_first = first;
+	g_signal_connect_swapped(first, "clicked", G_CALLBACK(places_refresh), st);
 	gtk_box_append(GTK_BOX(main_page), first);
+	gtk_box_append(GTK_BOX(main_page), nav_button(stack, "Theme", "theme", TRUE));
 	gtk_box_append(GTK_BOX(main_page), nav_button(stack, "Cheat sheet", "cheat", TRUE));
 	gtk_box_append(GTK_BOX(main_page), nav_button(stack, "Sorting", "sort", TRUE));
 	gtk_box_append(GTK_BOX(main_page), nav_button(stack, "File info bar", "info", TRUE));
@@ -3624,6 +5172,7 @@ build_menu_layer(State *st)
 	gtk_box_append(GTK_BOX(main_page), hidden);
 
 	gtk_stack_add_named(GTK_STACK(stack), main_page, "main");
+	gtk_stack_add_named(GTK_STACK(stack), build_places_page(st, stack), "places");
 	gtk_stack_add_named(GTK_STACK(stack), build_theme_page(st, stack), "theme");
 	gtk_stack_add_named(GTK_STACK(stack), build_cheat_page(st, stack), "cheat");
 	gtk_stack_add_named(GTK_STACK(stack), build_sort_page(st, stack), "sort");
@@ -3700,6 +5249,7 @@ user_css_setup(State *st)
 static void
 activate(GtkApplication *app, gpointer user_data)
 {
+	const FhiArgs *args = user_data;
 	GtkWidget *window = gtk_application_window_new(app);
 
 	/* One State shared by all callbacks. (Never freed: it lives as long as the
@@ -3707,10 +5257,14 @@ activate(GtkApplication *app, gpointer user_data)
 	State *st = g_new0(State, 1);
 	st->window = window;
 	st->notebook = gtk_notebook_new();   /* the tabs; see tab_new() */
+	g_object_add_weak_pointer(G_OBJECT(st->notebook), (gpointer *)&st->notebook);   /* NULL once the window is gone */
 	st->roles = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 	st->llm_act = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	st->marked = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 	st->bound_rows = g_hash_table_new(g_direct_hash, g_direct_equal);
+	st->archives = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, archive_free);
+	st->archives_busy = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	st->archive_cancel = g_cancellable_new();
 	st->ghosts = g_list_store_new(G_TYPE_FILE_INFO);
 	st->peeks = g_list_store_new(G_TYPE_FILE_INFO);
 	st->expanded = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
@@ -3748,14 +5302,21 @@ activate(GtkApplication *app, gpointer user_data)
 	gtk_icon_theme_add_search_path(gtk_icon_theme_get_for_display(gdk_display_get_default()), FHI_ICON_DIR);
 	gtk_window_set_icon_name(GTK_WINDOW(window), "fhi");
 
-	/* File list of the home directory */
-	GFile *home = g_file_new_for_path(g_get_home_dir());
+	/* File list of the folder we were asked to show, or the home directory */
+	GPtrArray *shows = fhi_calls_group((const char *const *)args->uris, args->select);
+	const FhiShow *first_show = NULL;   /* goes into the first tab */
+	for (guint i = 0; i < shows->len && first_show == NULL; i++)
+		if (((FhiShow *)shows->pdata[i])->dir) first_show = shows->pdata[i];
+	const char *start = first_show ? first_show->dir : g_get_home_dir();
+	if (first_show == NULL && args->workdir && g_file_test(args->workdir, G_FILE_TEST_IS_DIR)) start = args->workdir;
+	GFile *home = g_file_new_for_path(start);
 	GtkDirectoryList *dir_list = gtk_directory_list_new(FHI_ATTRS, home);
 	/* watch the folder, so files created or deleted by commands show up by themselves */
 	gtk_directory_list_set_monitored(dir_list, TRUE);
 	g_object_unref(home);
 	st->dir_list = dir_list;
 
+	g_signal_connect(dir_list, "notify::loading", G_CALLBACK(on_dir_loading), st);
 	g_signal_connect(dir_list, "items-changed", G_CALLBACK(on_dir_items_changed), st);
 
 	GtkSorter *sorter = GTK_SORTER(gtk_custom_sorter_new(compare_info, st, NULL));
@@ -3795,6 +5356,13 @@ activate(GtkApplication *app, gpointer user_data)
 	GtkWidget *scroller = gtk_scrolled_window_new();
 	gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroller), list_view);
 	gtk_widget_set_vexpand(scroller, TRUE);
+
+	/* Files dropped on the list, and the right-click menu */
+	gtk_widget_add_controller(scroller, files_drop_target(st, G_CALLBACK(on_list_drop), TRUE));
+	GtkGesture *right = gtk_gesture_click_new();
+	gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(right), GDK_BUTTON_SECONDARY);
+	g_signal_connect(right, "pressed", G_CALLBACK(on_list_right_click), st);
+	gtk_widget_add_controller(scroller, GTK_EVENT_CONTROLLER(right));
 
 	/* Left panel = file list on top, info bar about the selected file below it */
 	st->info_label = gtk_label_new(NULL);
@@ -3839,6 +5407,13 @@ activate(GtkApplication *app, gpointer user_data)
 	gtk_box_append(GTK_BOX(left), scroller);
 	gtk_box_append(GTK_BOX(left), st->filter_bar);
 	gtk_box_append(GTK_BOX(left), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+	st->status_label = gtk_label_new(NULL);   /* "Moved 2 files to the trash" */
+	gtk_label_set_xalign(GTK_LABEL(st->status_label), 0);
+	gtk_label_set_wrap(GTK_LABEL(st->status_label), TRUE);
+	gtk_label_set_wrap_mode(GTK_LABEL(st->status_label), PANGO_WRAP_WORD_CHAR);
+	gtk_widget_add_css_class(st->status_label, "fhi-status");
+	gtk_widget_set_visible(st->status_label, FALSE);
+	gtk_box_append(GTK_BOX(left), st->status_label);
 	gtk_box_append(GTK_BOX(left), bottom);
 	g_signal_connect(selection, "notify::selected-item", G_CALLBACK(on_selection_changed), st);
 
@@ -3874,7 +5449,8 @@ activate(GtkApplication *app, gpointer user_data)
 	GtkNotebook *nb = GTK_NOTEBOOK(st->notebook);
 	gtk_notebook_set_scrollable(nb, TRUE);
 	gtk_notebook_set_show_border(nb, FALSE);
-	tab_new(st, NULL, FALSE);
+	tab_new(st, start, FALSE, args->command);
+	gtk_widget_add_controller(st->notebook, files_drop_target(st, G_CALLBACK(on_terminal_drop), FALSE));
 	GtkWidget *plus = gtk_button_new_from_icon_name("list-add-symbolic");
 	gtk_button_set_has_frame(GTK_BUTTON(plus), FALSE);
 	gtk_widget_set_tooltip_text(plus, "New tab (Ctrl+Shift+T)");
@@ -3886,18 +5462,42 @@ activate(GtkApplication *app, gpointer user_data)
 	gtk_window_present(GTK_WINDOW(window));
 	gtk_window_set_default_size (GTK_WINDOW(window), 800, 600);
 
+	/* The first folder is in the first tab; any others get their own */
+	st->undo = g_ptr_array_new_with_free_func(undo_free);
+	for (guint i = 0; i < shows->len; i++) {
+		FhiShow *s = shows->pdata[i];
+		if (s == first_show) pick_files(st, s);
+		else if (s->dir) tab_new(st, s->dir, FALSE, NULL);
+		else show_remote(st, s->remote);
+	}
+	g_ptr_array_unref(shows);
+
+	/* From now on, `FHI <folder>` and "Show in folder" come to this window. `FHI -e` is a
+	 * one-off for a program, not a place to open folders. */
+	if (args->command == NULL) {
+		fhi_calls_listen(on_open_call, st);
+		g_signal_connect(window, "notify::is-active", G_CALLBACK(on_window_active), NULL);
+	}
 }
 
 int
 main(int argc, char *argv[])
 {
+	FhiArgs args;
+	int status;
+	if (!fhi_args_parse(argc, argv, &args, &status)) return status;
+	if (args.service) return fhi_calls_serve();
+	/* A folder to show: let the open window do it, if there is one */
+	if (args.uris[0] && !args.new_window && !args.command && !args.workdir && fhi_calls_hand_over(&args)) return 0;
+
 	fhi_icon_font_register(FHI_FONT_DIR "/SymbolsNerdFont-Regular.ttf");
 	GtkApplication *app = gtk_application_new("dev.forcedev.myterm", G_APPLICATION_NON_UNIQUE);
 	/* NON_UNIQUE: every launch is its own process. With the default, starting FHI
 	 * while another one runs only opens a window inside the OLD process, so a
 	 * freshly built version would silently never start. */
-	g_signal_connect(app, "activate", G_CALLBACK(activate), NULL);
-	int status = g_application_run(G_APPLICATION(app), argc, argv);
+	g_signal_connect(app, "activate", G_CALLBACK(activate), &args);
+	status = g_application_run(G_APPLICATION(app), 1, argv);   /* we have read the arguments ourselves */
 	g_object_unref(app);
+	fhi_ops_wait();   /* the window may be closed while files are still being copied */
 	return status;
 }

@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.1.7 - 2026-12-10
+
+FHI can now be a desktop's file manager and terminal.
+
+### Added
+- **Other programs can open folders in FHI.** `FHI <folder>`, `FHI --select <file>` and `FHI -e <command>`;
+  `FHI --service` answers "Show in folder" from browsers (`org.freedesktop.FileManager1`). Folders open as a
+  tab in the window used last, or in the tab that shows them already; `--new-window` opens a new one.
+- **`-DFHI_SYSTEM_DEFAULT=ON`** (for distros) installs the D-Bus service, the default-app entry and
+  `xdg-terminal-exec`, so all of that works without setup.
+- **File operations in the list:** copy / cut / paste (`Ctrl+C/X/V`, also with other programs), trash (`Delete`),
+  undo (`Ctrl+Z`), rename (`F2`), new folder (`Ctrl+Shift+N`) and a right-click menu. Nothing is ever overwritten.
+- **Drop files into FHI**: on the list (moves, or copies from another drive or with Ctrl; on a folder: into it) or
+  on the terminal (types the path).
+- **Archives.** `→` opens one in the list to show what is in it (folders inside too). `Enter` types the
+  command that extracts it and leaves the cursor where the destination goes; nothing runs until you press Enter.
+- **Places** in the menu: your folders, the trash, USB drives, phones and network shares. Needs `gvfs`.
+
+### Changed
+- Dragging files out of the list now also offers "move", so dropping them in a file manager moves them.
+
+### Fixed
+- Dragging called `g_object_unref()` on something that is not an object.
+- Enter could open another row than the highlighted one after marking files with Space or jumping with `←`.
+- Closing a window with several tabs touched tabs that were gone already.
+
 ## 0.1.6 - 2026-11-11
 
 ### Added

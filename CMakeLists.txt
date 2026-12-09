@@ -17,6 +17,9 @@ pkg_check_modules(VTE REQUIRED IMPORTED_TARGET vte-2.91-gtk4)
 #   - normal (CLion): the program runs from this folder and reads zsh/ and icons/ from here
 #   - -DFHI_PACKAGE=ON (the .deb): data files are installed under <prefix>/share/fhi
 option(FHI_PACKAGE "Build for installing (used by packaging/build-deb.sh)" OFF)
+# For a desktop or distro where FHI is THE file manager and terminal: also installs what makes other
+# programs use it without any setup. Off by default, or installing FHI would take both over anywhere.
+option(FHI_SYSTEM_DEFAULT "Install FHI as the system's file manager and terminal" OFF)
 
 if(FHI_PACKAGE)
 	set(FHI_DATA_DIR "${CMAKE_INSTALL_PREFIX}/share/fhi")
@@ -27,7 +30,7 @@ else()
 	set(FHI_DATA_DIR "${CMAKE_SOURCE_DIR}")
 endif()
 
-add_executable(FHI main.c preview.c filetype.c gitinfo.c sshinfo.c theme.c llmcli.c tmuxinfo.c)
+add_executable(FHI main.c preview.c filetype.c gitinfo.c sshinfo.c theme.c llmcli.c tmuxinfo.c filecalls.c fileops.c archive.c)
 target_link_libraries(FHI PRIVATE PkgConfig::GTK4 PkgConfig::VTE PkgConfig::FONTCONFIG)
 
 # Folders with the zsh startup files (the program tells zsh to read them via ZDOTDIR)
@@ -41,11 +44,21 @@ target_compile_definitions(FHI PRIVATE
 if(FHI_PACKAGE)
 	include(GNUInstallDirs)
 	install(TARGETS FHI RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-	install(DIRECTORY zsh/ DESTINATION share/fhi/zsh)   # includes the dotfiles
+	install(DIRECTORY zsh/ DESTINATION share/fhi/zsh PATTERN ".zcompdump*" EXCLUDE)   # includes the dotfiles
 	install(FILES icons/fhi.png DESTINATION share/fhi/icons)
 	install(DIRECTORY fonts/ DESTINATION share/fhi/fonts)   # Nerd Font symbols (MIT)
 	install(DIRECTORY themes/ DESTINATION share/fhi/themes)   # example / bundled themes
 	install(FILES icons/fhi.png DESTINATION share/icons/hicolor/256x256/apps)
 	install(FILES packaging/dev.forcedev.myterm.desktop DESTINATION share/applications)
+	if(FHI_SYSTEM_DEFAULT)
+		# "Show in folder". Not named after the bus name: GNOME Files owns that file.
+		configure_file(packaging/dev.forcedev.fhi.FileManager1.service.in
+			dev.forcedev.fhi.FileManager1.service @ONLY)
+		install(FILES "${CMAKE_CURRENT_BINARY_DIR}/dev.forcedev.fhi.FileManager1.service"
+			DESTINATION share/dbus-1/services)
+		# what opens folders, and what programs with Terminal=true are started in
+		install(FILES packaging/mimeapps.list DESTINATION share/applications)
+		install(PROGRAMS packaging/xdg-terminal-exec DESTINATION ${CMAKE_INSTALL_BINDIR})
+	endif()
 	install(FILES LICENSE DESTINATION share/doc/fhi RENAME copyright)
 endif()

@@ -1,0 +1,3 @@
+[Default Applications]
+inode/directory=dev.forcedev.myterm.desktop
+x-scheme-handler/trash=dev.forcedev.myterm.desktop

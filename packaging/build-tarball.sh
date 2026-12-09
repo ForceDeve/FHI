@@ -10,9 +10,10 @@ trap 'rm -rf "$WORK"' EXIT
 
 mkdir "$WORK/fhi-$VERSION"
 cd "$ROOT"
-cp -r CMakeLists.txt LICENSE README.md CHANGELOG.md main.c preview.c preview.h filetype.c filetype.h gitinfo.c gitinfo.h sshinfo.c sshinfo.h llmcli.c llmcli.h tmuxinfo.c tmuxinfo.h theme.c theme.h zsh icons fonts themes "$WORK/fhi-$VERSION/"
+cp -r CMakeLists.txt LICENSE README.md CHANGELOG.md main.c preview.c preview.h filetype.c filetype.h gitinfo.c gitinfo.h sshinfo.c sshinfo.h llmcli.c llmcli.h tmuxinfo.c tmuxinfo.h theme.c theme.h filecalls.c filecalls.h fileops.c fileops.h archive.c archive.h zsh icons fonts themes "$WORK/fhi-$VERSION/"
+rm -f "$WORK/fhi-$VERSION/zsh/".zcompdump*   # zsh's cache, made when FHI runs from this folder
 mkdir "$WORK/fhi-$VERSION/packaging"
-cp packaging/VERSION packaging/dev.forcedev.myterm.desktop packaging/PKGBUILD packaging/fhi.spec packaging/INSTALL.txt "$WORK/fhi-$VERSION/packaging/"
+cp packaging/VERSION packaging/dev.forcedev.myterm.desktop packaging/dev.forcedev.fhi.FileManager1.service.in packaging/mimeapps.list packaging/xdg-terminal-exec packaging/PKGBUILD packaging/fhi.spec packaging/INSTALL.txt "$WORK/fhi-$VERSION/packaging/"
 cp packaging/INSTALL.txt "$WORK/fhi-$VERSION/"
 
 # self-test: build + install from the copy

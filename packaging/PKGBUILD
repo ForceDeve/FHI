@@ -1,7 +1,7 @@
 # Maintainer: ForceDev <62995666+ForceDeve@users.noreply.github.com>
 # Build on Arch: put fhi-$pkgver.tar.gz (from packaging/build-tarball.sh) next to this file, run makepkg -si
 pkgname=fhi
-pkgver=0.1.6
+pkgver=0.1.7
 pkgrel=1
 pkgdesc="Terminal with a file list that previews what your command will do"
 arch=('x86_64' 'aarch64')
@@ -10,7 +10,9 @@ license=('custom:FHI')
 depends=('gtk4' 'vte4' 'zsh' 'fontconfig' 'pango' 'glib2')
 options=('!debug')
 makedepends=('cmake' 'ninja')
-optdepends=('git: preview of what git commit / git push will include')
+optdepends=('git: preview of what git commit / git push will include'
+            'gvfs: USB drives, phones and network shares in Places'
+            'unzip: zip archives' '7zip: 7z archives' 'unrar: rar archives')
 source=("$pkgname-$pkgver.tar.gz")
 sha256sums=('SKIP')
 

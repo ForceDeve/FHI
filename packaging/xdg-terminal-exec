@@ -1,0 +1,5 @@
+#!/bin/sh
+# Starts a command in FHI: what GLib and others look for to run programs with Terminal=true.
+if [ $# -eq 0 ]; then exec FHI; fi
+[ "$1" = "-e" ] && shift
+exec FHI -e "$@"
