@@ -4,7 +4,9 @@
  * Licensed under the FHI License, see the LICENSE file.
  */
 
+#define _GNU_SOURCE   /* FNM_CASEFOLD */
 #include "filecalls.h"
+#include <fnmatch.h>
 #include <string.h>
 
 #define MAX_FOLDERS 5   /* one call may not open a hundred tabs */
@@ -24,9 +26,87 @@ usage(void)
 	        "  --select                  highlight the files or folders where they are\n"
 	        "  -n, --new-window          always open a new window\n"
 	        "  --working-directory=DIR   a new window in DIR\n"
+	        "  --pick                    let the user select a file, and print its path (exit status 1: none selected);\n"
+	        "                            starts in the current folder, or in FOLDER\n"
+	        "  --multiple                with --pick: several files can be selected, one path per line\n"
+	        "  --directory               with --pick: select a folder\n"
+	        "  --save NAME               with --pick: choose where to save a file, called NAME to begin with; asks before\n"
+	        "                            an existing one is replaced (it only prints the path, saving is up to you)\n"
+	        "  --filter 'NAME|PATTERNS'  with --pick: show only these files: 'Pictures|*.png *.jpg' or 'Pictures|image/*'.\n"
+	        "                            Can be given several times, the user then chooses\n"
+	        "  --title TEXT              with --pick: the title of the window\n"
+	        "  --print0                  with --pick: end paths with a NUL byte instead of a line break\n"
 	        "  -e COMMAND [ARG]...       run COMMAND in a new window instead of zsh\n"
 	        "  --service                 answer \"Show in folder\" (org.freedesktop.FileManager1)\n"
 	        "  -h, --help\n");
+}
+
+static void
+pick_filter_free(gpointer p)
+{
+	FhiPickFilter *f = p;
+	g_free(f->name);
+	g_strfreev(f->patterns);
+	g_free(f);
+}
+
+/* "Pictures|*.png *.jpg" or just "*.png *.jpg" */
+static FhiPickFilter *
+pick_filter_new(const char *text)
+{
+	const char *bar = strrchr(text, '|');
+	FhiPickFilter *f = g_new0(FhiPickFilter, 1);
+	f->name = g_strstrip(bar ? g_strndup(text, (gsize)(bar - text)) : g_strdup(text));
+	char **words = g_strsplit_set(bar ? bar + 1 : text, " ;\t\n", -1);
+	GPtrArray *keep = g_ptr_array_new();
+	for (char **w = words; *w; w++) {
+		if (**w) g_ptr_array_add(keep, *w);
+		else g_free(*w);
+	}
+	g_free(words);
+	g_ptr_array_add(keep, NULL);
+	f->patterns = (char **)g_ptr_array_free(keep, FALSE);
+	return f;
+}
+
+gboolean
+fhi_pick_wants_mime(const FhiPickFilter *f)
+{
+	for (char **p = f->patterns; *p; p++)
+		if (strchr(*p, '/')) return TRUE;
+	return FALSE;
+}
+
+gboolean
+fhi_pick_matches(const FhiPickFilter *f, const char *name, const char *mime)
+{
+	if (f->patterns[0] == NULL) return TRUE;
+	for (char **p = f->patterns; *p; p++) {
+		if (strchr(*p, '/') == NULL) {
+			if (fnmatch(*p, name, FNM_CASEFOLD) == 0) return TRUE;
+		} else if (mime) {
+			if (fnmatch(*p, mime, 0) == 0) return TRUE;   /* also image and a star */
+			char *type = g_content_type_from_mime_type(*p);
+			gboolean is = type && g_content_type_is_a(mime, type);   /* C code is also text/plain */
+			g_free(type);
+			if (is) return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+/* The options that only go with --pick, and with each other */
+static const char *
+pick_mistake(const FhiArgs *a)
+{
+	if (a->pick && (a->command || a->service)) return "--pick does not go with -e or --service";
+	if (!a->pick && a->multiple) return "--multiple needs --pick";
+	if (!a->pick && a->directory) return "--directory needs --pick";
+	if (!a->pick && a->save) return "--save needs --pick";
+	if (!a->pick && a->filters->len) return "--filter needs --pick";
+	if (!a->pick && a->print0) return "--print0 needs --pick";
+	if (a->save && (a->multiple || a->directory)) return "--save does not go with --multiple or --directory";
+	return NULL;
 }
 
 gboolean
@@ -34,6 +114,7 @@ fhi_args_parse(int argc, char **argv, FhiArgs *out, int *status)
 {
 	memset(out, 0, sizeof *out);
 	*status = 0;
+	out->filters = g_ptr_array_new_with_free_func(pick_filter_free);
 	GPtrArray *uris = g_ptr_array_new();
 	gboolean only_files = FALSE;   /* after "--" */
 
@@ -50,6 +131,20 @@ fhi_args_parse(int argc, char **argv, FhiArgs *out, int *status)
 			out->select = TRUE;
 		} else if (strcmp(a, "--new-window") == 0 || strcmp(a, "-n") == 0) {
 			out->new_window = TRUE;
+		} else if (strcmp(a, "--pick") == 0) {
+			out->pick = TRUE;
+		} else if (strcmp(a, "--multiple") == 0) {
+			out->multiple = TRUE;
+		} else if (strcmp(a, "--directory") == 0) {
+			out->directory = TRUE;
+		} else if (strcmp(a, "--print0") == 0) {
+			out->print0 = TRUE;
+		} else if (g_str_has_prefix(a, "--save=") || (strcmp(a, "--save") == 0 && i + 1 < argc)) {
+			g_free(out->save);   /* a name, never a folder to go to */
+			const char *name = a[6] ? a + 7 : argv[++i];
+			out->save = name[0] ? g_path_get_basename(name) : g_strdup("");
+		} else if (g_str_has_prefix(a, "--filter=") || (strcmp(a, "--filter") == 0 && i + 1 < argc)) {
+			g_ptr_array_add(out->filters, pick_filter_new(a[8] ? a + 9 : argv[++i]));
 		} else if (strcmp(a, "--service") == 0) {
 			out->service = TRUE;
 		} else if (g_str_has_prefix(a, "--working-directory=")) {
@@ -57,9 +152,12 @@ fhi_args_parse(int argc, char **argv, FhiArgs *out, int *status)
 		} else if (strcmp(a, "--working-directory") == 0 && i + 1 < argc) {
 			out->workdir = g_strdup(argv[++i]);
 		} else if (g_str_has_prefix(a, "--title=")) {
-			/* other terminals have it; FHI's title is its own */
+			/* other terminals have it; FHI's title is its own, except with --pick */
+			g_free(out->title);
+			out->title = g_strdup(a + strlen("--title="));
 		} else if ((strcmp(a, "-T") == 0 || strcmp(a, "-t") == 0 || strcmp(a, "--title") == 0) && i + 1 < argc) {
-			i++;
+			g_free(out->title);
+			out->title = g_strdup(argv[++i]);
 		} else if ((strcmp(a, "-e") == 0 || strcmp(a, "-x") == 0 || strcmp(a, "--execute") == 0) && i + 1 < argc) {
 			out->command = g_strdupv(argv + i + 1);
 			break;   /* everything after it belongs to the command */
@@ -75,8 +173,15 @@ fhi_args_parse(int argc, char **argv, FhiArgs *out, int *status)
 			return FALSE;
 		}
 	}
+	const char *mistake = pick_mistake(out);
+	if (mistake) {
+		g_printerr("FHI: %s\n", mistake);
+		*status = 2;
+		return FALSE;
+	}
 	g_ptr_array_add(uris, NULL);
 	out->uris = (char **)g_ptr_array_free(uris, FALSE);
+	if (out->pick && out->workdir == NULL) out->workdir = g_get_current_dir();
 	if (out->workdir) {   /* relative to where we were started */
 		char *abs = g_canonicalize_filename(out->workdir, NULL);
 		g_free(out->workdir);

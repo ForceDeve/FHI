@@ -10,11 +10,18 @@
  *   FHI --select <file>     "Show in folder"
  *   FHI --service           the same over D-Bus (org.freedesktop.FileManager1), used by browsers
  *   FHI -e <command>        programs that want a terminal
+ *   FHI --pick              programs that want the user to choose a file
  */
 #ifndef FHI_FILECALLS_H
 #define FHI_FILECALLS_H
 
 #include <gio/gio.h>
+
+/* --filter: the kinds of files that can be picked */
+typedef struct {
+	char *name;             /* "Pictures" */
+	char **patterns;        /* "*.png" or, with a slash in it, a MIME type: "image/png", "image/*" */
+} FhiPickFilter;
 
 typedef struct {
 	char **uris;            /* what to show, as absolute URIs; NULL-terminated, may be empty */
@@ -23,6 +30,14 @@ typedef struct {
 	gboolean service;
 	char **command;         /* -e: run this instead of zsh, NULL = none */
 	char *workdir;          /* --working-directory, NULL = home */
+	gboolean pick;          /* --pick: the user chooses a file, we print its path */
+	gboolean multiple;      /* --multiple: or several files */
+	char *save;             /* --save: not a file that exists, but where to save one; its suggested name */
+	gboolean directory;     /* --directory: folders are picked, not files */
+	GPtrArray *filters;     /* --filter: FhiPickFilter*, the first one is active; empty = every file */
+	char *title;            /* --title: of the picker's window, NULL = the usual one */
+	gboolean print0;        /* --print0: the paths end in a NUL byte, not a line break */
+	GPtrArray *picked;      /* the paths that were chosen, NULL = none (yet) */
 	char *token;            /* activation token from whoever started us (lets the window take focus) */
 } FhiArgs;
 
@@ -35,6 +50,10 @@ typedef struct {
 
 /* Returns FALSE if the program should end right away, with *status. */
 gboolean fhi_args_parse(int argc, char **argv, FhiArgs *out, int *status);
+
+/* Does the file pass? `mime`: its type, only looked at if the patterns have any (fhi_pick_wants_mime()) */
+gboolean fhi_pick_matches(const FhiPickFilter *filter, const char *name, const char *mime);
+gboolean fhi_pick_wants_mime(const FhiPickFilter *filter);
 
 /* Group `uris` by folder (FhiShow*, at most a handful). Free with g_ptr_array_unref(). */
 GPtrArray *fhi_calls_group(const char *const *uris, gboolean select);

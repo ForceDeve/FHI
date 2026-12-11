@@ -4,7 +4,7 @@
 the folder you're in and highlights the files the command you're typing would affect, before you
 press Enter.
 
-> **Beta (0.1.7):** usable, but little tested outside the author's machine.
+> **Beta (0.1.8):** usable, but little tested outside the author's machine.
 
 ## Features
 
@@ -34,6 +34,8 @@ press Enter.
  – `→` opens the highlighted folder inside the list (indented, nesting works,
   no `cd`); `←` closes it, or jumps from an entry back to its folder. `Enter` still `cd`s, and keeps
   whatever you were typing on the command line.
+- **Image and video previews** – highlight one, or hover over it, and its row grows to show a small picture at the side
+  (three lines at most). Videos need `ffmpeg` or `ffmpegthumbnailer`. Turn it off under *File info bar* in the menu.
 - **Archives** – `→` on a zip, tar, 7z, rar (or jar, apk...) shows what is in it, `Enter` types the command that
   extracts it, such as `mkdir -p ▮ && tar -xf x.tar.gz -C $_`: fill in the destination and press Enter. Uses the
   programs you have (`tar`, `unzip`, `7z`, `unrar`). `Open with…` in the right-click menu still opens another app.
@@ -67,7 +69,8 @@ press Enter.
   on the terminal (types the path). Between folders it moves; hold Ctrl, or drop on another drive, to copy.
 - **File management** – `Ctrl+C/X/V` copy, cut and paste files (also with other programs), `Delete` moves to the
   trash, `Ctrl+Z` undoes, `F2` renames, `Ctrl+Shift+N` makes a folder; right click for a menu. Nothing is ever
-  overwritten. **Places** in the menu has the trash, USB drives, phones and network shares (needs `gvfs`).
+  overwritten. **Places** in the menu has the trash, `/` and `/boot`, USB drives, phones and network
+  shares (needs `gvfs`), and shows how much space drives have left.
 - **File-type icons** – a colored Nerd Font icon per file: languages (C, C++, Python, JS/TS, Rust,
   Go, GDScript, ...), config and data files, media, archives, and special names such as `Makefile`
   or `.gitignore`. A Symbols Nerd Font is bundled, nothing to install.
@@ -90,7 +93,13 @@ press Enter.
 | `FHI <folder>`, `xdg-open <folder>` | opens it in a tab of the last used window (`--new-window`: in a new one) |
 | `FHI --select <file>` | opens its folder with the file highlighted |
 | `FHI --service` | answers "Show in folder" (`org.freedesktop.FileManager1`) |
+| `FHI --pick [folder]` | asks for a file: `Enter` selects it, FHI prints its path and closes (exit status 1: none selected). `--multiple` allows several (`Space` marks them), one path per line |
+| `FHI --pick --directory` | asks for a folder: `Enter` selects the highlighted one, `Ctrl+Enter` the one you are in; double click goes into it |
+| `FHI --pick --save <name>` | asks where to save a file, and before replacing one; it only prints the path |
 | `FHI -e <command>` | runs the command in a new window, like any `x-terminal-emulator` |
+
+`--pick` also takes `--filter 'Pictures|*.png image/jpeg'` (only these files; several `--filter`s can be switched
+with `Ctrl+F`), `--title <text>` and `--print0` (paths end in a NUL byte, safe for any file name).
 
 To make it the default for folders: `xdg-mime default dev.forcedev.myterm.desktop inode/directory`.
 A desktop or distro that ships FHI as *the* file manager and terminal builds it with

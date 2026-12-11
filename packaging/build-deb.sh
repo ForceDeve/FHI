@@ -28,8 +28,8 @@ Section: utils
 Priority: optional
 Architecture: $ARCH
 Depends: zsh, libgtk-4-1 (>= 4.8), libvte-2.91-gtk4-0 (>= 0.70), libglib2.0-0, libpango-1.0-0, libfontconfig1
-Recommends: git, gvfs, gvfs-fuse, unzip
-Suggests: gvfs-backends, p7zip-full | 7zip, unrar
+Recommends: git, gvfs, gvfs-fuse, unzip, ffmpeg | ffmpegthumbnailer
+Suggests: gvfs-backends, p7zip-full | 7zip, unrar, webp-pixbuf-loader
 Provides: x-terminal-emulator
 Maintainer: $MAINTAINER
 Description: Terminal with a file list that previews what your command will do

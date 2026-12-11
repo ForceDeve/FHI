@@ -1,6 +1,6 @@
 %global debug_package %{nil}
 Name:           fhi
-Version:        0.1.7
+Version:        0.1.8
 Release:        1%{?dist}
 Summary:        Terminal with a file list that previews what your command will do
 License:        LicenseRef-FHI
@@ -19,6 +19,7 @@ Recommends:     git
 Recommends:     gvfs
 Recommends:     gvfs-fuse
 Recommends:     unzip
+Recommends:     ffmpegthumbnailer
 
 %description
 FHI is a GTK4 terminal that always runs zsh. Next to the terminal it shows
@@ -50,6 +51,9 @@ rm -rf %{buildroot}/usr/share/doc/fhi
 /usr/share/icons/hicolor/256x256/apps/fhi.png
 
 %changelog
+* Thu Dec 10 2026 ForceDev <62995666+ForceDeve@users.noreply.github.com> - 0.1.8-1
+- Package 0.1.8
+
 * Thu Dec 10 2026 ForceDev <62995666+ForceDeve@users.noreply.github.com> - 0.1.7-1
 - Package 0.1.7
 

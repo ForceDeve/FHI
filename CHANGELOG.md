@@ -1,10 +1,29 @@
 # Changelog
 
+## 0.1.8 - 2026-12-10
+
+Everything a desktop needs to use FHI for its file dialogs.
+
+### Added
+- **Image and video previews.** The highlighted file, or the one under the mouse, shows a small picture at the side
+  of its row, at most three lines high. Videos need `ffmpeg` (or `ffmpegthumbnailer`). Can be turned off in the
+  menu under *File info bar*.
+- **Places** shows the system (`/`) and `/boot` too, and the free and total space of drives.
+- **More for `FHI --pick`:** `--directory` selects a folder, `--save NAME` chooses where to save (asking before it
+  replaces a file), `--filter 'Pictures|*.png image/jpeg'` shows only some files (`Ctrl+F` switches between several),
+  `--title TEXT` names the window, `--print0` ends paths with a NUL byte.
+
+### Fixed
+- Closing the window could print GTK errors.
+
 ## 0.1.7 - 2026-12-10
 
 FHI can now be a desktop's file manager and terminal.
 
 ### Added
+- **File select mode.** `FHI --pick [folder]` lets other programs ask for a file: Enter on a file selects it,
+  prints its path and closes FHI. The terminal stays there to `cd` around. Marking several files is off
+  unless `--multiple` is given too.
 - **Other programs can open folders in FHI.** `FHI <folder>`, `FHI --select <file>` and `FHI -e <command>`;
   `FHI --service` answers "Show in folder" from browsers (`org.freedesktop.FileManager1`). Folders open as a
   tab in the window used last, or in the tab that shows them already; `--new-window` opens a new one.

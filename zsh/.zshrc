@@ -165,3 +165,34 @@ for __fhi_map in emacs viins vicmd; do
   bindkey -M $__fhi_map $'\e[7002~' __fhi_clear_line
 done
 unset __fhi_map
+
+# ---------------------------------------------------------------------------
+# `FHI --pick`: say what to do
+#
+# Right before the first prompt, when everything the startup files print (a
+# greeting, fastfetch...) is there, wipe it and show our message instead.
+# FHI_PICK is unset so that a zsh or an FHI started from this shell is a normal one.
+# ---------------------------------------------------------------------------
+if [[ -n "$FHI_PICK" ]]; then
+  typeset -g __fhi_pick=$FHI_PICK
+  unset FHI_PICK
+  __fhi_pick_message() {
+    add-zsh-hook -d precmd __fhi_pick_message
+    print -n '\e[H\e[2J\e[3J'
+    case $__fhi_pick in
+      save)
+        print -P '%BPlease choose where to save the file in the side tab%b'
+        print 'Enter in the name box saves it in the folder shown. You can cd to other folders here.\n' ;;
+      folder|folders)
+        print -P "%BPlease select the $__fhi_pick in the side tab%b"
+        print 'Enter selects it, Ctrl+Enter the one you are in. You can cd to other folders here.\n' ;;
+      files)
+        print -P '%BPlease select the files in the side tab%b'
+        print 'Space marks a file, Enter selects the marked ones. You can cd to other folders here.\n' ;;
+      *)
+        print -P '%BPlease select the file in the side tab%b'
+        print 'Enter selects it. You can cd to other folders here.\n' ;;
+    esac
+  }
+  add-zsh-hook precmd __fhi_pick_message
+fi
