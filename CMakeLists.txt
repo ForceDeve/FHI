@@ -42,7 +42,8 @@ target_compile_definitions(FHI PRIVATE
 	FHI_FONT_DIR="${FHI_DATA_DIR}/fonts"
 	FHI_THEME_DIR="${FHI_DATA_DIR}/themes"
 	FHI_APPS_DIR="${FHI_DATA_DIR}/apps"
-	FHI_EDITORS_FILE="${FHI_DATA_DIR}/editors.ini")
+	FHI_EDITORS_FILE="${FHI_DATA_DIR}/editors.ini"
+	FHI_SYSTEM_FILES="${FHI_DATA_DIR}/system-files")
 
 if(FHI_PACKAGE)
 	include(GNUInstallDirs)
@@ -53,6 +54,7 @@ if(FHI_PACKAGE)
 	install(DIRECTORY themes/ DESTINATION share/fhi/themes)   # example / bundled themes
 	install(DIRECTORY apps/ DESTINATION share/fhi/apps)   # terminal programs as default apps
 	install(FILES editors.ini DESTINATION share/fhi)       # the text editors FHI knows
+	install(FILES system-files DESTINATION share/fhi)      # what the "System files" row holds
 	install(FILES icons/fhi.png DESTINATION share/icons/hicolor/256x256/apps)
 	install(FILES packaging/dev.forcedev.myterm.desktop DESTINATION share/applications)
 	if(FHI_SYSTEM_DEFAULT)

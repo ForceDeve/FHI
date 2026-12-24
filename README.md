@@ -4,7 +4,7 @@
 the folder you're in and highlights the files the command you're typing would affect, before you
 press Enter.
 
-> **Beta (0.1.9):** usable, but little tested outside the author's machine.
+> **Beta (0.1.10):** usable, but little tested outside the author's machine.
 
 ## Features
 
@@ -89,6 +89,11 @@ press Enter.
 - **Sorting** – name, size, modified, created or type; `Shift+↑/↓` changes the mode, `Ctrl+R` reverses.
 - **File info bar** – type detected from the file header (not the extension), size (the total for a folder), created and
   last-accessed dates.
+- **System files** – the hidden files that are always in your home folder (`.config`, `.cache`, `.ssh`...) are one row,
+  *System files*, at the end of the list: `→` or `Enter` opens it, `←` closes it. Other hidden files stay visible, so you
+  notice when a program leaves a new one. While closed it takes the color of what your command does to a file in it.
+  Under *Hidden files* in the menu: show them all, group, or hide them. What belongs in it is in
+  [`system-files`](system-files); add or remove names in `~/.config/fhi/system-files`.
 - **Hamburger menu** (button, or `Tab` in the list) – themes and colors, cheat sheet, hidden files,
   sorting and info settings. See [Theming](#theming).
 

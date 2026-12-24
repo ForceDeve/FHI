@@ -40,10 +40,15 @@ static const char *const sort_dir_text[SORT_COUNT][2] = {
 	{ "A to Z", "Z to A" },
 };
 
+/* What to do with files starting with ".": the order is that of the menu */
+enum { HIDDEN_SHOW, HIDDEN_GROUP, HIDDEN_HIDE, HIDDEN_COUNT };
+static const char *const hidden_id[] = { "show", "group", "hide" };   /* in settings.ini */
+static const char *const hidden_name[] = { "Show", "Group system files", "Hide", NULL };
+
 /* Everything the hamburger menu can change. Saved in ~/.config/fhi/settings.ini */
 typedef struct {
 	FhiTheme theme;             /* colors, scheme, corners, opacity (see theme.h) */
-	gboolean show_hidden;       /* list files starting with "." */
+	int hidden_mode;            /* HIDDEN_*: files starting with "." */
 	gboolean info_type, info_size, info_created, info_accessed;
 	gboolean thumbs;            /* preview the highlighted image or video in the list */
 	gboolean info_wrap;         /* wrap the info bar instead of cutting it off */
@@ -102,7 +107,14 @@ typedef struct {
 	Settings cfg;
 	gboolean system_dark;            /* the system's dark-theme setting at startup */
 	GtkCssProvider *css;             /* rebuilt whenever a theme setting changes */
-	GtkFilter *hidden_filter;        /* hides dotfiles when cfg.show_hidden is off */
+	GtkFilter *hidden_filter;        /* hides dotfiles (cfg.hidden_mode), and what the closed group holds */
+
+	/* --- "System files": the constant dotfiles of the home folder as one row --- */
+	GHashTable *system_names;        /* the names that belong in it (a set), see system-files */
+	GListStore *group_store;         /* holds group_row while there is something to group */
+	GFileInfo *group_row;            /* the row itself; it is no file, so row_path() is NULL */
+	gboolean group_active;           /* the list shows the home folder, and groups */
+	gboolean group_open;
 	GtkWidget *info_label;           /* the file info bar under the list */
 	GCancellable *dirsize_cancel;    /* running folder size calculation, if any */
 	char *dirsize_path;              /* folder whose size dirsize_bytes holds (NULL = none) */
@@ -275,7 +287,16 @@ row_key(GFileInfo *info)
 
 #define PEEK_MAX_DEPTH 24
 
-/* The folders a row sits in, outermost first, ending with the row itself. Returns the length. */
+/* Does this row belong in "System files"? Only the files themselves, not what is in an opened folder */
+static gboolean
+in_system_group(State *st, GFileInfo *info)
+{
+	return st->group_active && info != st->group_row &&
+	       !g_file_info_has_attribute(info, "fhi::parent") && !g_file_info_get_attribute_boolean(info, "fhi::ghost") &&
+	       g_hash_table_contains(st->system_names, g_file_info_get_name(info));
+}
+
+/* The folders a row sits in (and "System files"), outermost first, ending with the row itself. Returns the length. */
 static int
 row_chain(State *st, GFileInfo *row, GFileInfo **chain)
 {
@@ -285,11 +306,30 @@ row_chain(State *st, GFileInfo *row, GFileInfo **chain)
 	while (cur != NULL && n < PEEK_MAX_DEPTH) {
 		tmp[n++] = cur;
 		const char *parent = g_file_info_get_attribute_string(cur, "fhi::parent");
-		if (parent == NULL) break;
+		if (parent == NULL) {
+			if (n < PEEK_MAX_DEPTH && in_system_group(st, cur)) tmp[n++] = st->group_row;
+			break;
+		}
 		cur = g_hash_table_lookup(st->peek_info, parent);
 	}
 	for (int i = 0; i < n; i++) chain[i] = tmp[n - 1 - i];
 	return n;
+}
+
+/* Is the row somewhere in "System files", itself or the opened folder it is in? */
+static gboolean
+under_system_group(State *st, GFileInfo *info)
+{
+	if (!st->group_active) return FALSE;
+	GFileInfo *chain[PEEK_MAX_DEPTH];
+	int n = row_chain(st, info, chain);
+	return n > 1 && chain[0] == st->group_row;
+}
+
+static void
+row_indent_update(State *st, GtkWidget *box, GFileInfo *info)
+{
+	gtk_widget_set_margin_start(box, (row_depth(info) + under_system_group(st, info)) * 18);
 }
 
 /* The CSS classes used to color a row, indexed by FhiRole (see style in activate) */
@@ -353,6 +393,21 @@ row_note_update(State *st, GtkWidget *box)
 	g_free(valid);
 }
 
+/* The closed group stands for its files: the strongest thing the typed command does to one of them,
+ * so that `rm -r .config` is red here too. */
+static FhiRole
+group_role(State *st)
+{
+	FhiRole role = FHI_ROLE_NONE;
+	GHashTableIter it;
+	gpointer name, value;
+	g_hash_table_iter_init(&it, st->roles);
+	while (g_hash_table_iter_next(&it, &name, &value))
+		if ((FhiRole)GPOINTER_TO_INT(value) > role && g_hash_table_contains(st->system_names, name))
+			role = GPOINTER_TO_INT(value);
+	return role;
+}
+
 /* Give one row the color that matches what the typed command does to its file. */
 static void
 apply_row_style(State *st, GtkWidget *box)
@@ -370,6 +425,7 @@ apply_row_style(State *st, GtkWidget *box)
 
 	const char *name = g_object_get_data(G_OBJECT(box), "fhi-name");
 	FhiRole role = name ? GPOINTER_TO_INT(g_hash_table_lookup(st->roles, name)) : FHI_ROLE_NONE;
+	if (g_object_get_data(G_OBJECT(box), "fhi-info") == st->group_row && !st->group_open) role = group_role(st);
 	if (role != FHI_ROLE_NONE) {   /* what the typed command does wins over the assistant's work */
 		gtk_widget_add_css_class(box, role_class[role]);
 		return;
@@ -616,6 +672,7 @@ update_row_icon(State *st, GtkWidget *box)
 	gboolean is_dir = g_file_info_get_file_type(info) == G_FILE_TYPE_DIRECTORY;
 	const char *color;
 	const char *glyph = fhi_file_icon(g_file_info_get_name(info), is_dir, &color);
+	if (info == st->group_row) glyph = st->group_open ? "\uf07c" : "\uf013";   /* open folder, cog */
 	if (is_dir && g_hash_table_size(st->expanded) > 0) {
 		char *path = peek_path(info);
 		if (path && g_hash_table_contains(st->expanded, path)) glyph = "\uf07c";   /* open folder */
@@ -638,14 +695,15 @@ bind_item(GtkSignalListItemFactory *factory, GtkListItem *item, gpointer user_da
 	gboolean peeked = g_file_info_has_attribute(info, "fhi::depth");
 	g_object_set_data(G_OBJECT(box), "fhi-info", info);   /* borrowed: valid while the row is bound */
 	update_row_icon(st, box);
-	gtk_widget_set_margin_start(box, row_depth(info) * 18);
+	row_indent_update(st, box, info);
 	gtk_label_set_text(GTK_LABEL(label), g_file_info_get_display_name(info));
 	g_object_set_data(G_OBJECT(box), "fhi-note", NULL);
 
 	/* Remember which file this row shows, and keep track of the row, so that
 	 * update_preview() can recolor it later without GTK asking again. */
 	g_object_set_data_full(G_OBJECT(box), "fhi-name",
-	                       peeked ? NULL : g_strdup(g_file_info_get_name(info)), g_free);   /* peeked rows are never highlighted */
+	                       peeked || info == st->group_row ? NULL : g_strdup(g_file_info_get_name(info)),
+	                       g_free);   /* peeked rows are never highlighted */
 	g_object_set_data_full(G_OBJECT(box), "fhi-path", row_path(info), g_free);   /* NULL for ghosts */
 	g_hash_table_add(st->bound_rows, box);
 
@@ -899,6 +957,9 @@ compare_siblings(State *st, GFileInfo *a, GFileInfo *b)
 {
 	const Settings *c = &st->cfg;
 
+	/* "System files" is the last one, however the list is sorted */
+	if (a == st->group_row || b == st->group_row) return (a == st->group_row) - (b == st->group_row);
+
 	if (c->folders_first) {
 		gboolean da = g_file_info_get_file_type(a) == G_FILE_TYPE_DIRECTORY;
 		gboolean db = g_file_info_get_file_type(b) == G_FILE_TYPE_DIRECTORY;
@@ -993,6 +1054,7 @@ add_git_hits(GPtrArray *hits, GPtrArray *files, FhiRole role)
 }
 
 static void update_preview(State *st, const char *buffer);
+static gboolean same_dir(const char *a, const char *b);
 static void sed_request(State *st, FhiSedJob *job);
 
 /* The worker thread finished a git query (see gitinfo.c): redo the preview with its answer */
@@ -1346,12 +1408,15 @@ static void peek_refresh(State *st);
 static void peek_clear_all(State *st);
 static void archives_clear(State *st);
 
+static void group_update(State *st);
+
 /* Runs once GTK is idle, i.e. after it has finished handling the file change. */
 static gboolean
 preview_idle_cb(gpointer user_data)
 {
 	State *st = user_data;
 	st->preview_idle = 0;
+	group_update(st);
 	peek_refresh(st);
 	update_preview(st, st->last_buffer ? st->last_buffer : "");
 	return G_SOURCE_REMOVE;   /* run only once */
@@ -1406,6 +1471,7 @@ sidebar_set_dir(State *st, GFile *file)
 		peek_clear_all(st);
 		archives_clear(st);
 		gtk_directory_list_set_file(list, file);
+		group_update(st);   /* at once: names like ".config" mean nothing special elsewhere */
 		if (had_focus) gtk_widget_grab_focus(st->list_view);
 	}
 }
@@ -1541,6 +1607,128 @@ list_has_focus(State *st)
 {
 	GtkWidget *focus = gtk_window_get_focus(GTK_WINDOW(st->window));
 	return focus != NULL && (focus == st->list_view || gtk_widget_is_ancestor(focus, st->list_view));
+}
+
+/* ---- "System files": the constant dotfiles of the home folder as one row ---- */
+
+/* One of the two lists of names, the second one changes the first: see system-files */
+static void
+system_names_read(GHashTable *names, const char *path)
+{
+	char *text = NULL;
+	if (!g_file_get_contents(path, &text, NULL, NULL)) return;
+	char **lines = g_strsplit(text, "\n", -1);
+	for (char **l = lines; *l; l++) {
+		char *name = g_strstrip(*l);
+		if (*name == '\0' || *name == '#') continue;
+		if (*name == '!') g_hash_table_remove(names, name + 1);
+		else g_hash_table_add(names, g_strdup(name));
+	}
+	g_strfreev(lines);
+	g_free(text);
+}
+
+static void
+group_init(State *st)
+{
+	st->system_names = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	system_names_read(st->system_names, FHI_SYSTEM_FILES);
+	char *own = g_build_filename(g_get_user_config_dir(), "fhi", "system-files", NULL);
+	system_names_read(st->system_names, own);
+	g_free(own);
+
+	st->group_store = g_list_store_new(G_TYPE_FILE_INFO);
+	st->group_row = g_file_info_new();
+	g_file_info_set_name(st->group_row, "System files");
+	g_file_info_set_display_name(st->group_row, "System files");
+	g_file_info_set_file_type(st->group_row, G_FILE_TYPE_DIRECTORY);
+	g_file_info_set_size(st->group_row, 0);
+}
+
+/* Files you no longer see must not stay marked: Delete would take them along */
+static void
+group_unmark(State *st)
+{
+	if (g_hash_table_size(st->marked) == 0) return;
+	char *home = list_dir_path(st);
+	char *prefix = g_strdup_printf("%s/", home ? home : "");
+	GHashTableIter it;
+	gpointer path;
+	g_hash_table_iter_init(&it, st->marked);
+	while (g_hash_table_iter_next(&it, &path, NULL)) {
+		if (!g_str_has_prefix(path, prefix)) continue;
+		const char *rest = (char *)path + strlen(prefix);
+		char *first = g_strndup(rest, strcspn(rest, "/"));
+		if (g_hash_table_contains(st->system_names, first)) g_hash_table_iter_remove(&it);
+		g_free(first);
+	}
+	g_free(prefix);
+	g_free(home);
+	marks_changed(st);
+}
+
+static void
+group_set_open(State *st, gboolean open)
+{
+	if (st->group_open == open) return;
+	st->group_open = open;
+	if (!open) group_unmark(st);
+	gtk_filter_changed(st->hidden_filter, GTK_FILTER_CHANGE_DIFFERENT);
+	refresh_row_icons(st);
+	refresh_all_rows(st);
+}
+
+/*
+ * The folder, its files, the filter or the setting changed: is there something to group, and how much?
+ * Only at the top of the home folder. While you filter the list there is no group, so that typing
+ * ".con" finds .config. Not to be called while GTK's models are changing (see on_dir_items_changed).
+ */
+static void
+group_update(State *st)
+{
+	char *dir = list_dir_path(st);
+	const char *home = g_get_home_dir();
+	gboolean active = st->cfg.hidden_mode == HIDDEN_GROUP && st->filter == NULL && dir &&
+	                  (strcmp(dir, home) == 0 || same_dir(dir, home));
+	g_free(dir);
+
+	guint count = 0;
+	GListModel *files = G_LIST_MODEL(st->dir_list);
+	for (guint i = 0, n = active ? g_list_model_get_n_items(files) : 0; i < n; i++) {
+		GFileInfo *info = g_list_model_get_item(files, i);
+		count += g_hash_table_contains(st->system_names, g_file_info_get_name(info));
+		g_object_unref(info);
+	}
+	gboolean changed = active != st->group_active;
+	/* The list is being read again: the row stays (and stays highlighted), its files are coming */
+	if (!changed && count == 0 && gtk_directory_list_is_loading(st->dir_list)) return;
+
+	st->group_active = active;
+	if (changed) gtk_filter_changed(st->hidden_filter, GTK_FILTER_CHANGE_DIFFERENT);
+
+	char *text = g_strdup_printf("System files (%u)", count);
+	gboolean new_text = strcmp(text, g_file_info_get_display_name(st->group_row)) != 0;
+	if (new_text) g_file_info_set_display_name(st->group_row, text);
+	gboolean there = g_list_model_get_n_items(G_LIST_MODEL(st->group_store)) > 0;
+	if (count > 0 && !there) g_list_store_append(st->group_store, st->group_row);
+	else if (count == 0 && there) g_list_store_remove_all(st->group_store);
+
+	if (changed) {
+		if (active && !st->group_open) group_unmark(st);
+		gtk_sorter_changed(st->sorter, GTK_SORTER_CHANGE_DIFFERENT);
+	}
+	if (changed || new_text) {
+		GHashTableIter it;
+		gpointer box;
+		g_hash_table_iter_init(&it, st->bound_rows);
+		while (g_hash_table_iter_next(&it, &box, NULL)) {
+			GFileInfo *info = g_object_get_data(G_OBJECT(box), "fhi-info");
+			row_indent_update(st, box, info);
+			if (info == st->group_row)
+				gtk_label_set_text(GTK_LABEL(gtk_widget_get_next_sibling(gtk_widget_get_first_child(box))), text);
+		}
+	}
+	g_free(text);
 }
 
 /* Close every peeked folder (used when the directory changes) */
@@ -1801,11 +1989,16 @@ peek_key(State *st, gboolean open)
 {
 	GFileInfo *info = gtk_single_selection_get_selected_item(st->selection);   /* not ours */
 	if (info == NULL) return;
+	guint pos = gtk_single_selection_get_selected(st->selection);
+	guint n = g_list_model_get_n_items(G_LIST_MODEL(st->selection));
+	if (info == st->group_row) {
+		if (open && st->group_open && pos + 1 < n) select_row(st, pos + 1);
+		else group_set_open(st, open);
+		return;
+	}
 	char *path = peek_path(info);
 	if (path == NULL) return;   /* ghost */
 	gboolean is_open = g_hash_table_contains(st->expanded, path);
-	guint pos = gtk_single_selection_get_selected(st->selection);
-	guint n = g_list_model_get_n_items(G_LIST_MODEL(st->selection));
 
 	if (open) {
 		if (!is_open) peek_open(st, info);
@@ -1821,6 +2014,15 @@ peek_key(State *st, gboolean open)
 			g_free(rp);
 			g_object_unref(row);
 			if (hit) {
+				select_row(st, i);
+				break;
+			}
+		}
+	} else if (in_system_group(st, info)) {
+		for (guint i = 0; i < pos; i++) {
+			gpointer row = g_list_model_get_item(G_LIST_MODEL(st->selection), i);
+			g_object_unref(row);   /* the model keeps it alive */
+			if (row == st->group_row) {
 				select_row(st, i);
 				break;
 			}
@@ -2322,6 +2524,7 @@ picker_accept(State *st, GFileInfo *info)
 /*
  * Enter (or double click) on a row of the file list.
  * GtkListView emits "activate" with the row number ("position").
+ *   - "System files" -> open or close it
  *   - directory -> make the terminal cd into it (the list follows by itself,
  *                  through on_cwd_changed, once the next prompt appears)
  *   - archive   -> type the command that extracts it, for you to finish
@@ -2337,6 +2540,11 @@ on_row_activated(GtkListView *view, guint position, gpointer user_data)
 	/* get_item returns a new reference, so we unref it at the end */
 	GFileInfo *info = g_list_model_get_item(G_LIST_MODEL(st->selection), position);
 	if (info == NULL) return;
+	if (info == st->group_row) {
+		group_set_open(st, !st->group_open);
+		g_object_unref(info);
+		return;
+	}
 
 	/* GtkDirectoryList stores the GFile of every entry in this attribute.
 	 * The object belongs to "info", so we must not unref it. */
@@ -3139,6 +3347,8 @@ static void
 on_dir_loading(GObject *list, GParamSpec *pspec, gpointer user_data)
 {
 	State *st = user_data;
+	if (!gtk_directory_list_is_loading(GTK_DIRECTORY_LIST(list)) && st->preview_idle == 0)
+		st->preview_idle = g_idle_add(preview_idle_cb, st);   /* group_update() waits for the end */
 	if (st->pick_names == NULL) return;
 	if (gtk_directory_list_is_loading(GTK_DIRECTORY_LIST(list))) {
 		/* reloading (zsh's first prompt does that): the highlight is lost, so set it again.
@@ -3157,7 +3367,10 @@ pick_files(State *st, const FhiShow *show)
 	if (show->names->len == 0) return;
 	st->pick_dir = g_strdup(show->dir);
 	st->pick_names = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-	for (guint i = 0; i < show->names->len; i++) g_hash_table_add(st->pick_names, g_strdup(show->names->pdata[i]));
+	for (guint i = 0; i < show->names->len; i++) {
+		g_hash_table_add(st->pick_names, g_strdup(show->names->pdata[i]));
+		if (g_hash_table_contains(st->system_names, show->names->pdata[i])) st->group_open = TRUE;
+	}
 	st->pick_until = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
 	st->pick_applied = FALSE;
 	gtk_filter_changed(st->hidden_filter, GTK_FILTER_CHANGE_DIFFERENT);
@@ -4575,7 +4788,7 @@ static void
 settings_defaults(Settings *c)
 {
 	fhi_theme_init(&c->theme);
-	c->show_hidden = TRUE;
+	c->hidden_mode = HIDDEN_GROUP;
 	c->info_type = c->info_size = c->info_created = c->info_accessed = TRUE;
 	c->thumbs = TRUE;
 	c->info_wrap = FALSE;
@@ -4620,7 +4833,13 @@ load_settings(State *st)
 		g_free(c->term_font);
 		c->term_font = g_key_file_get_string(kf, "fhi", "term_font", NULL);
 		if (c->term_font && !*c->term_font) g_clear_pointer(&c->term_font, g_free);
-		kf_get_bool(kf, "show_hidden", &c->show_hidden);
+		gboolean show = TRUE;   /* all there was up to 0.1.9 */
+		kf_get_bool(kf, "show_hidden", &show);
+		if (g_key_file_has_key(kf, "fhi", "show_hidden", NULL)) c->hidden_mode = show ? HIDDEN_SHOW : HIDDEN_HIDE;
+		char *hidden = g_key_file_get_string(kf, "fhi", "hidden_files", NULL);
+		for (int i = 0; hidden && i < HIDDEN_COUNT; i++)
+			if (strcmp(hidden, hidden_id[i]) == 0) c->hidden_mode = i;
+		g_free(hidden);
 		kf_get_bool(kf, "info_type", &c->info_type);
 		kf_get_bool(kf, "info_size", &c->info_size);
 		kf_get_bool(kf, "info_created", &c->info_created);
@@ -4645,7 +4864,7 @@ save_settings(State *st)
 	fhi_theme_save_group(&c->theme, kf, "fhi");
 	if (st->theme_id) g_key_file_set_string(kf, "fhi", "theme", st->theme_id);
 	if (c->term_font) g_key_file_set_string(kf, "fhi", "term_font", c->term_font);
-	g_key_file_set_boolean(kf, "fhi", "show_hidden", c->show_hidden);
+	g_key_file_set_string(kf, "fhi", "hidden_files", hidden_id[c->hidden_mode]);
 	g_key_file_set_boolean(kf, "fhi", "info_type", c->info_type);
 	g_key_file_set_boolean(kf, "fhi", "info_size", c->info_size);
 	g_key_file_set_boolean(kf, "fhi", "info_created", c->info_created);
@@ -4872,7 +5091,9 @@ update_info(State *st)
 	GFileInfo *sel = st->selection ? gtk_single_selection_get_selected_item(st->selection) : NULL;
 	GFile *file = sel ? G_FILE(g_file_info_get_attribute_object(sel, "standard::file")) : NULL;
 
-	if (sel && g_file_info_has_attribute(sel, "fhi::archive")) {
+	if (sel && sel == st->group_row) {
+		g_string_assign(out, "Always in your home folder. → or Enter opens this");
+	} else if (sel && g_file_info_has_attribute(sel, "fhi::archive")) {
 		char *name = g_path_get_basename(g_file_info_get_attribute_string(sel, "fhi::archive"));
 		g_string_printf(out, "In %s", name);
 		g_free(name);
@@ -4939,9 +5160,14 @@ hidden_filter_func(gpointer item, gpointer user_data)
 {
 	State *st = user_data;
 	const char *name = g_file_info_get_name(G_FILE_INFO(item));
-	if (name == NULL) return TRUE;
+	if (name == NULL || item == st->group_row) return TRUE;
 	if (st->pick_names && g_hash_table_contains(st->pick_names, name)) return TRUE;   /* another program asked for it */
-	if (!st->cfg.show_hidden && name[0] == '.') return FALSE;
+	if (st->cfg.hidden_mode == HIDDEN_HIDE) {   /* what is in an opened hidden folder goes with it */
+		GFileInfo *chain[PEEK_MAX_DEPTH];
+		for (int i = 0, n = row_chain(st, item, chain); i < n; i++)
+			if (g_file_info_get_name(chain[i])[0] == '.') return FALSE;
+	}
+	if (!st->group_open && under_system_group(st, item)) return FALSE;
 	if (!picker_filter_shows(st, G_FILE_INFO(item))) return FALSE;
 	return fhi_filter_matches(st->filter, name);
 }
@@ -5114,6 +5340,7 @@ apply_all(State *st, gboolean save)
 	for (int i = 0; i < gtk_notebook_get_n_pages(nb); i++)
 		apply_terminal_font(st, VTE_TERMINAL(gtk_notebook_get_nth_page(nb, i)));
 
+	group_update(st);
 	gtk_filter_changed(st->hidden_filter, GTK_FILTER_CHANGE_DIFFERENT);
 	if (st->sorter) gtk_sorter_changed(st->sorter, GTK_SORTER_CHANGE_DIFFERENT);
 	if (st->sort_label) {
@@ -5767,6 +5994,7 @@ build_cheat_page(State *st, GtkWidget *stack)
 		{ "Enter", "Open the file, or cd into the folder; your typed command is kept. With an editor (vim, nano, micro, ...) in front, a text file is opened there instead (file list)" },
 		{ "↑  ↓ or the mouse", "On an image or video: shows a small preview of it (file list; can be turned off under File info bar)" },
 		{ "→ / ←", "Open / close the highlighted folder or archive in place (file list)" },
+		{ "System files", "The files that are always in your home folder, as one row: → or Enter opens it, ← closes it. Hidden files in this menu turns it on or off" },
 		{ "Enter on an archive", "Types the command that extracts it; add the destination and press Enter" },
 		{ "Backspace", "Go up one folder (cd ..) (file list)" },
 		{ "Space", "Mark / unmark the file (file list). Shift + Enter then pastes all marked files, and dragging one drags them all. Ctrl + A marks everything shown, Esc clears the marks (they also clear after a paste or drop)" },
@@ -5912,6 +6140,7 @@ on_filter_changed(GtkEditable *entry, gpointer user_data)
 	fhi_filter_free(st->filter);
 	const char *text = gtk_editable_get_text(entry);
 	st->filter = *text ? fhi_filter_new(text) : NULL;
+	group_update(st);
 	gtk_filter_changed(st->hidden_filter, GTK_FILTER_CHANGE_DIFFERENT);
 	update_info(st);
 
@@ -6029,6 +6258,14 @@ build_places_page(State *st, GtkWidget *stack)
 	return page;
 }
 
+static void
+on_hidden_changed(GObject *dd, GParamSpec *pspec, gpointer user_data)
+{
+	State *st = user_data;
+	st->cfg.hidden_mode = CLAMP((int)gtk_drop_down_get_selected(GTK_DROP_DOWN(dd)), 0, HIDDEN_COUNT - 1);
+	apply_all(st, TRUE);
+}
+
 static GtkWidget *
 build_menu_layer(State *st)
 {
@@ -6047,7 +6284,15 @@ build_menu_layer(State *st)
 	gtk_box_append(GTK_BOX(main_page), nav_button(stack, "Sorting", "sort", TRUE));
 	gtk_box_append(GTK_BOX(main_page), nav_button(stack, "File info bar", "info", TRUE));
 	gtk_box_append(GTK_BOX(main_page), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
-	GtkWidget *hidden = switch_row(st, "Show hidden files", &st->cfg.show_hidden);
+	GtkWidget *hidden = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+	GtkWidget *hidden_label = gtk_label_new("Hidden files");
+	gtk_label_set_xalign(GTK_LABEL(hidden_label), 0);
+	gtk_widget_set_hexpand(hidden_label, TRUE);
+	GtkWidget *hidden_dd = gtk_drop_down_new_from_strings(hidden_name);
+	gtk_drop_down_set_selected(GTK_DROP_DOWN(hidden_dd), st->cfg.hidden_mode);
+	g_signal_connect(hidden_dd, "notify::selected", G_CALLBACK(on_hidden_changed), st);
+	gtk_box_append(GTK_BOX(hidden), hidden_label);
+	gtk_box_append(GTK_BOX(hidden), hidden_dd);
 	gtk_widget_set_margin_start(hidden, 12);
 	gtk_widget_set_margin_end(hidden, 12);
 	gtk_widget_set_margin_top(hidden, 4);
@@ -6154,6 +6399,7 @@ activate(GtkApplication *app, gpointer user_data)
 	st->archive_cancel = g_cancellable_new();
 	st->ghosts = g_list_store_new(G_TYPE_FILE_INFO);
 	st->peeks = g_list_store_new(G_TYPE_FILE_INFO);
+	group_init(st);
 	st->expanded = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 	st->peek_info = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
 
@@ -6212,10 +6458,11 @@ activate(GtkApplication *app, gpointer user_data)
 	st->sorter = sorter;
 
 	/* The list shows the real files AND the ghost rows, merged into one model */
-	GListStore *sources = g_list_store_new(G_TYPE_OBJECT);   /* holds the two models */
+	GListStore *sources = g_list_store_new(G_TYPE_OBJECT);   /* holds the models */
 	g_list_store_append(sources, dir_list);
 	g_list_store_append(sources, st->ghosts);
 	g_list_store_append(sources, st->peeks);
+	g_list_store_append(sources, st->group_store);
 	GtkFlattenListModel *merged = gtk_flatten_list_model_new(G_LIST_MODEL(sources));
 
 	/* dotfiles can be hidden from the menu; the filter is re-run by apply_all() */

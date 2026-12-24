@@ -1,0 +1,24 @@
+# FHI: the files in your home folder that are always there, whatever you do. With "Hidden files" set to
+# "Group system files" (in the menu) they are one row, "System files", that opens with Right or Enter.
+# Hidden files that aren't listed stay visible, so you notice when a program leaves a new one.
+#
+# Your own changes go in ~/.config/fhi/system-files, read after this file (by windows opened later):
+#   .name     one more
+#   !.name    not this one
+# One per line, without the folder; # starts a comment.
+
+# The standard places for settings, data and caches
+.config
+.local
+.cache
+# Programs that only look here
+.var
+.steam
+.steampath
+.steampid
+.gphoto
+.java
+.pki
+.ssh
+.gnupg
+.mozilla

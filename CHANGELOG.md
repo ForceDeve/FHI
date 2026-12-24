@@ -1,6 +1,16 @@
 # Changelog
 
-## 0.1.9 - unreleased
+## 0.1.10 - 2026-12-24
+
+### Added
+- **System files as one row.** The hidden files that are always in your home folder are grouped at the end of the list.
+  *Hidden files* in the menu now has three choices: show, group system files, hide. New setups start with the group;
+  if you used FHI before, your choice stays until you change it. Your own list: `~/.config/fhi/system-files`.
+
+### Fixed
+- Hiding hidden files left the contents of an opened hidden folder in the list.
+
+## 0.1.9 - 2026-12-11
 
 ### Added
 - **Terminal programs and scripts as default apps.** `FHI --app-default text-editor` makes micro the desktop's text
