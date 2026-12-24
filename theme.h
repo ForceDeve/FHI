@@ -28,7 +28,7 @@
  *   term_fg    = #6b4457
  *   cursor     = #e75a8f
  *   palette    = #000000;#cd0000;... (16 colors: the terminal's ANSI colors)
- *   touch / create / dest / remove = #rrggbb     command preview highlights
+ *   touch / create / dest / remove / overwrite = #rrggbb     command preview highlights
  *   radius     = 12               # rounded corners in px (0 = square)
  *   opacity    = 90               # percent, 100 = solid (see fhi_theme_css)
  */
@@ -36,7 +36,7 @@
 enum {
 	TC_WINDOW_BG, TC_WINDOW_FG, TC_PANEL_BG, TC_ACCENT,
 	TC_TERM_BG, TC_TERM_FG, TC_CURSOR,
-	TC_TOUCH, TC_CREATE, TC_DEST, TC_REMOVE,
+	TC_TOUCH, TC_CREATE, TC_DEST, TC_REMOVE, TC_OVERWRITE,
 	TC_COUNT
 };
 

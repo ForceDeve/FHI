@@ -1,6 +1,6 @@
 %global debug_package %{nil}
 Name:           fhi
-Version:        0.1.8
+Version:        0.1.9
 Release:        1%{?dist}
 Summary:        Terminal with a file list that previews what your command will do
 License:        LicenseRef-FHI

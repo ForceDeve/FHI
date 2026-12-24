@@ -9,6 +9,7 @@ list(APPEND CMAKE_PREFIX_PATH "$ENV{HOME}/.local")
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4)
+pkg_check_modules(GIOUNIX REQUIRED IMPORTED_TARGET gio-unix-2.0)   # part of GLib: reading .desktop files
 # VTE's GTK4 build is a separate package (libvte-2.91-gtk4-dev); plain "vte" is the old GTK2 one
 pkg_check_modules(FONTCONFIG REQUIRED IMPORTED_TARGET fontconfig)
 pkg_check_modules(VTE REQUIRED IMPORTED_TARGET vte-2.91-gtk4)
@@ -30,8 +31,8 @@ else()
 	set(FHI_DATA_DIR "${CMAKE_SOURCE_DIR}")
 endif()
 
-add_executable(FHI main.c preview.c filetype.c gitinfo.c sshinfo.c theme.c llmcli.c tmuxinfo.c filecalls.c fileops.c archive.c thumb.c)
-target_link_libraries(FHI PRIVATE PkgConfig::GTK4 PkgConfig::VTE PkgConfig::FONTCONFIG)
+add_executable(FHI main.c preview.c filetype.c gitinfo.c sshinfo.c theme.c llmcli.c tmuxinfo.c filecalls.c fileops.c archive.c thumb.c rename.c sedinfo.c editors.c apps.c links.c)
+target_link_libraries(FHI PRIVATE PkgConfig::GTK4 PkgConfig::GIOUNIX PkgConfig::VTE PkgConfig::FONTCONFIG)
 
 # Folders with the zsh startup files (the program tells zsh to read them via ZDOTDIR)
 # and the window icon.
@@ -39,7 +40,9 @@ target_compile_definitions(FHI PRIVATE
 	FHI_ZSH_DIR="${FHI_DATA_DIR}/zsh"
 	FHI_ICON_DIR="${FHI_DATA_DIR}/icons"
 	FHI_FONT_DIR="${FHI_DATA_DIR}/fonts"
-	FHI_THEME_DIR="${FHI_DATA_DIR}/themes")
+	FHI_THEME_DIR="${FHI_DATA_DIR}/themes"
+	FHI_APPS_DIR="${FHI_DATA_DIR}/apps"
+	FHI_EDITORS_FILE="${FHI_DATA_DIR}/editors.ini")
 
 if(FHI_PACKAGE)
 	include(GNUInstallDirs)
@@ -48,6 +51,8 @@ if(FHI_PACKAGE)
 	install(FILES icons/fhi.png DESTINATION share/fhi/icons)
 	install(DIRECTORY fonts/ DESTINATION share/fhi/fonts)   # Nerd Font symbols (MIT)
 	install(DIRECTORY themes/ DESTINATION share/fhi/themes)   # example / bundled themes
+	install(DIRECTORY apps/ DESTINATION share/fhi/apps)   # terminal programs as default apps
+	install(FILES editors.ini DESTINATION share/fhi)       # the text editors FHI knows
 	install(FILES icons/fhi.png DESTINATION share/icons/hicolor/256x256/apps)
 	install(FILES packaging/dev.forcedev.myterm.desktop DESTINATION share/applications)
 	if(FHI_SYSTEM_DEFAULT)

@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.1.9 - unreleased
+
+### Added
+- **Terminal programs and scripts as default apps.** `FHI --app-default text-editor` makes micro the desktop's text
+  editor, in a tab of FHI; `FHI --app-set text-editor hx` swaps it for any other program. Apps are small files in
+  `~/.config/fhi/apps`, so a new one needs no new FHI. `FHI --app-reset` puts back what was there before.
+- **micro**: Enter on a text file opens it in a new tab of the running micro.
+- **Any terminal text editor is recognised**: the ones in `editors.ini` (add yours in `~/.config/fhi/editors.ini`),
+  `$EDITOR`, installed apps, Debian's alternatives, and programs that were started with a text file. Also inside
+  `sudo` or `git commit`.
+- **Overwrite warning.** Files that would lose what is in them are orange, and a line under the list names them, also
+  those in other folders (`cp a.txt docs/`). Says so too when a command empties a file before reading it
+  (`sort a > a`) or throws away uncommitted changes (`git restore`).
+- **Rename preview.** `mv`, `git mv`, `rename` (both kinds), `zmv` and `mmv` show the new name behind the old one.
+- **sed preview.** How many lines a `sed` changes in each file, and the first of them, before and after. It runs as
+  `sed --sandbox` without `-i`, which cannot write anything.
+- **Links.** Ctrl+click opens addresses in the terminal, and links that programs make (`ls --hyperlink`).
+- The command preview knows many more commands that write files: `dd`, `tar c`, `curl`, `wget`, `gcc -o`, `gzip`, `tee`,
+  `truncate`, `install`, `rsync`, `ffmpeg`, `git clone`, `zip`...
+
+### Fixed
+- Command preview: `>>` counted as overwriting; `cd x && rm y` lit up the `y` of this folder; the text of a `<<END`
+  block was read as commands; `sudo -u bob rm x` and `if ...; then rm x` were not understood.
+
 ## 0.1.8 - 2026-12-10
 
 Everything a desktop needs to use FHI for its file dialogs.

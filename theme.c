@@ -16,17 +16,17 @@
 static const char *const color_key[TC_COUNT] = {
 	"window_bg", "window_fg", "panel_bg", "accent",
 	"term_bg", "term_fg", "cursor",
-	"touch", "create", "dest", "remove",
+	"touch", "create", "dest", "remove", "overwrite",
 };
 static const char *const color_label[TC_COUNT] = {
 	"Window background", "Text", "File list background", "Accent",
 	"Terminal background", "Terminal text", "Cursor",
-	"Mentioned file", "Created file", "Destination", "Removed file",
+	"Mentioned file", "Created file", "Destination", "Removed file", "Overwritten file",
 };
 /* Only the preview highlights have a value of their own; the rest follow the system */
 static const char *const color_default[TC_COUNT] = {
 	NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-	"#e5a50a", "#26a269", "#3584e4", "#e01b24",
+	"#e5a50a", "#26a269", "#3584e4", "#e01b24", "#ff7800",
 };
 
 const char *fhi_theme_color_key(int idx) { return color_key[idx]; }

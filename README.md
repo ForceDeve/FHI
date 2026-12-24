@@ -4,14 +4,18 @@
 the folder you're in and highlights the files the command you're typing would affect, before you
 press Enter.
 
-> **Beta (0.1.8):** usable, but little tested outside the author's machine.
+> **Beta (0.1.9):** usable, but little tested outside the author's machine.
 
 ## Features
 
 - **Command preview** – files light up by what the command would do: mentioned (yellow), created
   (green), `mv`/`cp`/`ln` destination (blue), deleted (red). Understands globs, `{a,b}` braces,
   quoting, `sudo`, redirections and pipes. Files a command would create appear as faint ghost rows.
-  `git commit` lights up the files it would commit (staged ones, or all tracked changes with `-a`)
+- **Overwrite warning** – files that would lose what is in them turn orange, and a line under the list names them
+  (also in other folders: `cp a.txt docs/`). It warns, it does not stop you.
+- **Rename and sed previews** – `mv`, `rename`, `zmv` and `mmv` show each file's new name behind the old one; `sed`
+  shows how many lines it changes in each file and what the first one becomes.
+- **git preview** – `git commit` lights up the files it would commit (staged ones, or all tracked changes with `-a`)
   and `git push` the files in the commits it would send. Needs `git`; a change inside a subfolder
   lights up that folder.
 - **Build and packaging previews** – commands that read a file without naming it light that file
@@ -21,11 +25,13 @@ press Enter.
   `./script` you are about to run. `cargo clean` shows `target/` as deleted. Building another
   folder (`make -C x`, `cmake ..`) lights nothing up.
 - **Keyboard-driven list** – `Shift+←/→` switch between list and terminal, `Enter` opens a file or
-  `cd`s into a folder, `Shift+Enter` pastes the path into whatever runs in the terminal (shell-quoted at the prompt, plain text in vim/nano, a quoted string in python), `Backspace` is `cd ..`.
+  `cd`s into a folder, `Shift+Enter` pastes the path into whatever runs in the terminal (shell-quoted at the prompt, plain text in editors, a quoted string in python), `Backspace` is `cd ..`.
   `Ctrl+Shift+C` / `Ctrl+Shift+V` copy and paste in the terminal.
-- **Editor integration** – with vim or nano open, `Enter` on a text or source file saves what you
-  were editing and continues in the new file (vim: `:update | edit`; nano: a new buffer). If the
-  save fails, for example a read-only file, vim stays where it is and nothing is lost.
+- **Editor integration** – with a text editor open, `Enter` on a text or source file opens it there: vim and nano
+  save what you were editing first, micro opens a new tab, helix, kakoune and emacs a new buffer. Nothing is lost if
+  the save fails. FHI recognises practically any terminal editor; how to open files in yours can be added in
+  `~/.config/fhi/editors.ini` (see [`editors.ini`](editors.ini)).
+- **Links** – `Ctrl+click` opens an address in the terminal, or a link made by a program (`ls --hyperlink`).
 - **Multi-select** – `Space` marks the highlighted file (marked rows get a bar and bold text, a
   counter shows how many) and steps to the next one; `Ctrl+A` marks everything shown, `Esc` clears.
   `Shift+Enter` then pastes **all** marked files (several quoted paths in the shell, several
@@ -105,6 +111,21 @@ To make it the default for folders: `xdg-mime default dev.forcedev.myterm.deskto
 A desktop or distro that ships FHI as *the* file manager and terminal builds it with
 `-DFHI_SYSTEM_DEFAULT=ON`, which also installs the D-Bus service, the defaults and `xdg-terminal-exec`.
 
+## Terminal programs as default apps
+
+The desktop can open files with a terminal program or a script, in a tab of FHI. For micro as the text editor:
+
+```sh
+FHI --app-default text-editor           # text files now open in micro, in FHI
+FHI --app-set text-editor nano          # another editor: that is all, no need to repeat the first line
+FHI --app-reset text-editor             # back to what it was before
+FHI --apps                              # what there is
+```
+
+Anything else works the same way: `FHI --app-set viewer --types='image/png image/jpeg' ~/bin/view.sh`, then
+`FHI --app-default viewer`. Every app is a small file in `~/.config/fhi/apps/`;
+[`apps/text-editor.ini`](apps/text-editor.ini) explains what can be in it.
+
 ## Theming
 
 FHI follows your GTK theme by default. Everything below is optional, and anything a theme leaves
@@ -127,7 +148,7 @@ setup. Pick a theme or tweak any color in the menu (**Theme**), or write it down
   term_fg    = #6b4457
   cursor     = #e75a8f
   palette    = #6b4457;#e0607e;...   # the terminal's 16 ANSI colors
-  touch = #f5d08a   create = #a3d9b9   dest = #a3c0ee   remove = #f28ba2   # command preview
+  touch = #f5d08a   create = #a3d9b9   dest = #a3c0ee   remove = #f28ba2   overwrite = #ffb37a   # command preview
   radius     = 12               # corner radius in px
   opacity    = 90               # window transparency, 20..100
   ```

@@ -11,6 +11,7 @@
  *   FHI --service           the same over D-Bus (org.freedesktop.FileManager1), used by browsers
  *   FHI -e <command>        programs that want a terminal
  *   FHI --pick              programs that want the user to choose a file
+ *   FHI --run <app> <file>  a terminal program that is the default for something (see apps.h)
  */
 #ifndef FHI_FILECALLS_H
 #define FHI_FILECALLS_H
@@ -38,6 +39,9 @@ typedef struct {
 	char *title;            /* --title: of the picker's window, NULL = the usual one */
 	gboolean print0;        /* --print0: the paths end in a NUL byte, not a line break */
 	GPtrArray *picked;      /* the paths that were chosen, NULL = none (yet) */
+	char *run_app;          /* --run: the app to start with `uris`, NULL = none */
+	const char *app_verb;   /* --apps, --app-set...: not a window but a command, see fhi_apps_main() */
+	char **app_args;
 	char *token;            /* activation token from whoever started us (lets the window take focus) */
 } FhiArgs;
 
@@ -59,11 +63,12 @@ gboolean fhi_pick_wants_mime(const FhiPickFilter *filter);
 GPtrArray *fhi_calls_group(const char *const *uris, gboolean select);
 
 /* Ask the FHI window that was used last to show `args`. FALSE: there is none, open one. */
-gboolean fhi_calls_hand_over(const FhiArgs *args);
+gboolean fhi_calls_hand_over(const FhiArgs *args);   /* with run_app: to start that app */
 
 /* Let this window answer fhi_calls_hand_over() of later launches... */
 typedef void (*FhiOpenFunc)(const char *const *uris, gboolean select, const char *token, gpointer data);
-void fhi_calls_listen(FhiOpenFunc func, gpointer data);
+typedef void (*FhiRunFunc)(const char *app, const char *const *uris, const char *token, gpointer data);
+void fhi_calls_listen(FhiOpenFunc open, FhiRunFunc run, gpointer data);
 /* ...and say it is the one that was used last (call when it gets focus). */
 void fhi_calls_claim(void);
 

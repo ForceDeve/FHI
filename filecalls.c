@@ -37,8 +37,15 @@ usage(void)
 	        "  --title TEXT              with --pick: the title of the window\n"
 	        "  --print0                  with --pick: end paths with a NUL byte instead of a line break\n"
 	        "  -e COMMAND [ARG]...       run COMMAND in a new window instead of zsh\n"
+	        "  --run APP [FILE]...       open the files with an app of FHI's, see --apps\n"
 	        "  --service                 answer \"Show in folder\" (org.freedesktop.FileManager1)\n"
-	        "  -h, --help\n");
+	        "  -h, --help\n\n"
+	        "Terminal programs and scripts as default apps:\n"
+	        "  --apps                    list them\n"
+	        "  --app-set APP COMMAND     the program APP starts, like: --app-set text-editor micro\n"
+	        "  --app-set APP --types='image/png image/jpeg' COMMAND      a new app\n"
+	        "  --app-default APP         let the desktop open the files with it\n"
+	        "  --app-reset APP           undo that\n");
 }
 
 static void
@@ -145,6 +152,16 @@ fhi_args_parse(int argc, char **argv, FhiArgs *out, int *status)
 			out->save = name[0] ? g_path_get_basename(name) : g_strdup("");
 		} else if (g_str_has_prefix(a, "--filter=") || (strcmp(a, "--filter") == 0 && i + 1 < argc)) {
 			g_ptr_array_add(out->filters, pick_filter_new(a[8] ? a + 9 : argv[++i]));
+		} else if (strcmp(a, "--run") == 0 && i + 1 < argc) {
+			g_free(out->run_app);
+			out->run_app = g_strdup(argv[++i]);
+			only_files = TRUE;   /* whatever they are called */
+			if (i + 1 < argc && strcmp(argv[i + 1], "--") == 0) i++;
+		} else if (strcmp(a, "--apps") == 0 || strcmp(a, "--app-set") == 0 || strcmp(a, "--app-default") == 0 ||
+		           strcmp(a, "--app-reset") == 0) {
+			out->app_verb = a;
+			out->app_args = g_strdupv(argv + i + 1);
+			break;
 		} else if (strcmp(a, "--service") == 0) {
 			out->service = TRUE;
 		} else if (g_str_has_prefix(a, "--working-directory=")) {
@@ -287,8 +304,9 @@ fhi_calls_hand_over(const FhiArgs *args)
 {
 	GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
 	if (bus == NULL) return FALSE;
-	GVariant *r = g_dbus_connection_call_sync(bus, WIN_NAME, WIN_PATH, WIN_NAME, "Open",
-	    g_variant_new("(^asbs)", args->uris, args->select, args->token), NULL,
+	GVariant *params = args->run_app ? g_variant_new("(s^ass)", args->run_app, args->uris, args->token)
+	                                 : g_variant_new("(^asbs)", args->uris, args->select, args->token);
+	GVariant *r = g_dbus_connection_call_sync(bus, WIN_NAME, WIN_PATH, WIN_NAME, args->run_app ? "Run" : "Open", params, NULL,
 	    G_DBUS_CALL_FLAGS_NO_AUTO_START, 3000, NULL, NULL);
 	g_object_unref(bus);
 	if (r == NULL) return FALSE;   /* no window (or a stuck one) */
@@ -299,9 +317,12 @@ fhi_calls_hand_over(const FhiArgs *args)
 static const char win_xml[] =
 	"<node><interface name='" WIN_NAME "'>"
 	"<method name='Open'><arg type='as' direction='in'/><arg type='b' direction='in'/><arg type='s' direction='in'/></method>"
+	/* only the name of an app: which command that is, is in the user's own files */
+	"<method name='Run'><arg type='s' direction='in'/><arg type='as' direction='in'/><arg type='s' direction='in'/></method>"
 	"</interface></node>";
 
 static FhiOpenFunc open_func;
+static FhiRunFunc run_func;
 static gpointer open_data;
 static gboolean listening;
 
@@ -311,19 +332,25 @@ on_win_call(GDBusConnection *bus, const char *sender, const char *path, const ch
 {
 	const char **uris = NULL;
 	gboolean select = FALSE;
-	const char *token = NULL;
-	g_variant_get(params, "(^a&sb&s)", &uris, &select, &token);
-	open_func(uris, select, token, open_data);
+	const char *token = NULL, *app = NULL;
+	if (strcmp(method, "Run") == 0) {
+		g_variant_get(params, "(&s^a&s&s)", &app, &uris, &token);
+		run_func(app, uris, token, open_data);
+	} else {
+		g_variant_get(params, "(^a&sb&s)", &uris, &select, &token);
+		open_func(uris, select, token, open_data);
+	}
 	g_free(uris);
 	g_dbus_method_invocation_return_value(inv, NULL);
 }
 
 void
-fhi_calls_listen(FhiOpenFunc func, gpointer data)
+fhi_calls_listen(FhiOpenFunc open, FhiRunFunc run, gpointer data)
 {
 	GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
 	if (bus == NULL) return;   /* no session bus: every launch gets its own window */
-	open_func = func;
+	open_func = open;
+	run_func = run;
 	open_data = data;
 	GDBusNodeInfo *node = g_dbus_node_info_new_for_xml(win_xml, NULL);
 	static const GDBusInterfaceVTable vtable = { on_win_call, NULL, NULL, { 0 } };

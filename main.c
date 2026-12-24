@@ -25,6 +25,10 @@
 #include "fileops.h"
 #include "archive.h"
 #include "thumb.h"
+#include "sedinfo.h"
+#include "editors.h"
+#include "apps.h"
+#include "links.h"
 #include <strings.h>
 
 /* Sort modes. For size / dates the "normal" direction is largest / newest first. */
@@ -80,6 +84,15 @@ typedef struct {
 	GHashTable *bound_rows;          /* the row widgets currently on screen */
 	char *last_buffer;               /* the last command line text we received */
 	GPtrArray *names_cache;          /* NULL-terminated names of the listed files; NULL = rebuild (see update_preview) */
+	GHashTable *notes;               /* path -> what is shown behind the name: "→ b.txt", "3 lines" */
+	GtkWidget *warn_label;           /* "Overwrites a.txt", under the list */
+	GtkWidget *sed_label;            /* the first lines a typed sed changes */
+	char *sed_key;                   /* the sed command the preview is of, NULL = none */
+	FhiSedJob *sed_job;              /* waiting for sed_timer */
+	guint sed_timer;
+	GCancellable *sed_cancel;
+	char *sed_text;                  /* for sed_label */
+	GHashTable *sed_notes;           /* path -> note, from sed */
 	char *ghost_key;                 /* names of the current ghosts, to spot changes */
 	guint preview_idle;              /* id of a scheduled update_preview(), 0 if none */
 	guint resync_timer;              /* id of a scheduled resync_directory(), 0 if none */
@@ -281,7 +294,7 @@ row_chain(State *st, GFileInfo *row, GFileInfo **chain)
 
 /* The CSS classes used to color a row, indexed by FhiRole (see style in activate) */
 static const char *const role_class[] = {
-	NULL, "fhi-touch", "fhi-create", "fhi-dest", "fhi-remove"
+	NULL, "fhi-touch", "fhi-create", "fhi-dest", "fhi-overwrite", "fhi-remove"
 };
 
 /* A file an AI assistant just created or edited; the row stays lit for a few seconds */
@@ -319,10 +332,32 @@ row_llm_act(State *st, GtkWidget *box)
 	return act;
 }
 
+/* The name, with what the typed command does to it behind it: "a.txt  → b.txt" */
+static void
+row_note_update(State *st, GtkWidget *box)
+{
+	GFileInfo *info = g_object_get_data(G_OBJECT(box), "fhi-info");
+	const char *path = g_object_get_data(G_OBJECT(box), "fhi-path");
+	const char *note = path ? g_hash_table_lookup(st->notes, path) : NULL;
+	if (info == NULL || g_strcmp0(note, g_object_get_data(G_OBJECT(box), "fhi-note")) == 0) return;
+	g_object_set_data_full(G_OBJECT(box), "fhi-note", g_strdup(note), g_free);
+	GtkWidget *label = gtk_widget_get_next_sibling(gtk_widget_get_first_child(box));
+	if (note == NULL) {
+		gtk_label_set_text(GTK_LABEL(label), g_file_info_get_display_name(info));
+		return;
+	}
+	char *valid = g_utf8_make_valid(note, -1);
+	char *markup = g_markup_printf_escaped("%s  <span alpha=\"70%%\"><i>%s</i></span>", g_file_info_get_display_name(info), valid);
+	gtk_label_set_markup(GTK_LABEL(label), markup);
+	g_free(markup);
+	g_free(valid);
+}
+
 /* Give one row the color that matches what the typed command does to its file. */
 static void
 apply_row_style(State *st, GtkWidget *box)
 {
+	row_note_update(st, box);
 	for (guint i = 1; i < G_N_ELEMENTS(role_class); i++)
 		gtk_widget_remove_css_class(box, role_class[i]);
 	gtk_widget_remove_css_class(box, "fhi-llm-new");
@@ -605,6 +640,7 @@ bind_item(GtkSignalListItemFactory *factory, GtkListItem *item, gpointer user_da
 	update_row_icon(st, box);
 	gtk_widget_set_margin_start(box, row_depth(info) * 18);
 	gtk_label_set_text(GTK_LABEL(label), g_file_info_get_display_name(info));
+	g_object_set_data(G_OBJECT(box), "fhi-note", NULL);
 
 	/* Remember which file this row shows, and keep track of the row, so that
 	 * update_preview() can recolor it later without GTK asking again. */
@@ -957,6 +993,7 @@ add_git_hits(GPtrArray *hits, GPtrArray *files, FhiRole role)
 }
 
 static void update_preview(State *st, const char *buffer);
+static void sed_request(State *st, FhiSedJob *job);
 
 /* The worker thread finished a git query (see gitinfo.c): redo the preview with its answer */
 static void
@@ -964,6 +1001,125 @@ on_git_ready(gpointer user_data)
 {
 	State *st = user_data;
 	update_preview(st, st->last_buffer ? st->last_buffer : "");
+}
+
+/* `git restore`: of the mentioned files (or of all), the ones with changes lose them */
+static void
+add_discards(GPtrArray *hits, GPtrArray *files, gboolean all, GPtrArray *names)
+{
+	if (files == NULL) return;   /* git is still working on it */
+	GPtrArray *lost = g_ptr_array_new_with_free_func(g_free);
+	for (guint i = 0; i < files->len; i++) {
+		gboolean yes = all;
+		for (guint k = 0; k < hits->len && !yes; k++) yes = strcmp(((FhiHit *)hits->pdata[k])->name, files->pdata[i]) == 0;
+		if (!yes) continue;
+		g_ptr_array_add(lost, g_strdup(files->pdata[i]));
+		g_ptr_array_add(names, g_strdup(files->pdata[i]));
+	}
+	g_ptr_array_unref(files);
+	add_git_hits(hits, lost, FHI_ROLE_OVERWRITE);
+}
+
+/* "Overwrites a.txt, b.txt and 3 more" */
+static void
+warn_line(GString *out, const char *what, GPtrArray *names, const char *end)
+{
+	if (names->len == 0) return;
+	g_string_append_printf(out, "%s⚠ %s ", out->len ? "\n" : "", what);
+	for (guint i = 0; i < names->len && i < 3; i++) g_string_append_printf(out, "%s%s", i ? ", " : "", (char *)names->pdata[i]);
+	if (names->len > 3) g_string_append_printf(out, " and %u more", names->len - 3);
+	g_string_append(out, end);
+}
+
+/* What would be lost, under the list */
+static void
+warn_update(State *st, const FhiPreview *p, GPtrArray *discards)
+{
+	GString *text = g_string_new(NULL);
+	warn_line(text, "Empties", p->empties, " before reading it");
+	GPtrArray *rest = g_ptr_array_new();
+	for (guint i = 0; i < p->overwrites->len; i++)
+		if (!g_ptr_array_find_with_equal_func(p->empties, p->overwrites->pdata[i], g_str_equal, NULL)) g_ptr_array_add(rest, p->overwrites->pdata[i]);
+	warn_line(text, "Overwrites", rest, "");
+	warn_line(text, "Throws away your changes to", discards, "");
+	char *valid = g_utf8_make_valid(text->str, -1);
+	gtk_label_set_text(GTK_LABEL(st->warn_label), valid);
+	gtk_widget_set_visible(st->warn_label, *valid != '\0');
+	g_free(valid);
+	g_ptr_array_unref(rest);
+	g_string_free(text, TRUE);
+}
+
+/* ---- what a sed command changes (see sedinfo.c) ---- */
+
+static void
+on_sed_done(GPtrArray *files, gpointer user_data)
+{
+	State *st = user_data;
+	if (st->notebook == NULL) return;
+	GString *text = g_string_new(NULL);
+	guint shown = 0;
+	for (guint i = 0; i < files->len; i++) {
+		const FhiSedFile *f = files->pdata[i];
+		char *note;
+		if (f->removed == 0 && f->added == 0) note = g_strdup("no change");
+		else if (f->removed == f->added) note = g_strdup_printf("%d line%s", f->added, f->added == 1 ? "" : "s");
+		else if (f->added == 0) note = g_strdup_printf("−%d line%s", f->removed, f->removed == 1 ? "" : "s");
+		else note = g_strdup_printf("+%d −%d lines", f->added, f->removed);
+		g_hash_table_insert(st->sed_notes, g_strdup(f->path), note);
+		if ((f->removed || f->added) && shown++ < 3) {
+			char *base = g_path_get_basename(f->path);
+			g_string_append_printf(text, "%s%s:%d", text->len ? "\n" : "", base, f->line);
+			if (f->before) g_string_append_printf(text, "\n− %s", f->before);
+			if (f->after) g_string_append_printf(text, "\n+ %s", f->after);
+			g_free(base);
+		}
+	}
+	g_free(st->sed_text);
+	st->sed_text = g_utf8_make_valid(text->str, -1);
+	g_string_free(text, TRUE);
+	gtk_label_set_text(GTK_LABEL(st->sed_label), st->sed_text);
+	gtk_widget_set_visible(st->sed_label, st->sed_text[0] != '\0');
+	update_preview(st, st->last_buffer ? st->last_buffer : "");   /* the notes on the rows */
+}
+
+static gboolean
+sed_start(gpointer user_data)
+{
+	State *st = user_data;
+	st->sed_timer = 0;
+	st->sed_cancel = g_cancellable_new();
+	fhi_sed_run(st->sed_job, st->sed_cancel, on_sed_done, st);
+	st->sed_job = NULL;
+	return G_SOURCE_REMOVE;
+}
+
+/* This is the sed command now (`job` is taken; NULL: there is none) */
+static void
+sed_request(State *st, FhiSedJob *job)
+{
+	char *key = NULL;
+	if (job) {
+		char *args = g_strjoinv("\n", job->args), *files = g_strjoinv("\n", job->files);
+		key = g_strconcat(args, "\n\n", files, NULL);
+		g_free(args);
+		g_free(files);
+	}
+	if (g_strcmp0(key, st->sed_key) == 0) {
+		g_free(key);
+		fhi_sed_job_free(job);
+		return;
+	}
+	g_free(st->sed_key);
+	st->sed_key = key;
+	if (st->sed_cancel) g_cancellable_cancel(st->sed_cancel);
+	g_clear_object(&st->sed_cancel);
+	fhi_sed_job_free(st->sed_job);
+	st->sed_job = job;
+	g_hash_table_remove_all(st->sed_notes);
+	gtk_widget_set_visible(st->sed_label, FALSE);
+	if (st->sed_timer) g_source_remove(st->sed_timer);
+	st->sed_timer = job ? g_timeout_add(250, sed_start, st) : 0;   /* once the typing pauses */
 }
 
 /*
@@ -974,6 +1130,7 @@ on_git_ready(gpointer user_data)
 static void
 update_preview(State *st, const char *buffer)
 {
+	if (st->notebook == NULL) return;   /* the window was closed */
 	/* copy first: `buffer` may be st->last_buffer itself */
 	char *copy = g_strdup(buffer);
 	g_free(st->last_buffer);
@@ -1004,14 +1161,31 @@ update_preview(State *st, const char *buffer)
 	}
 	GPtrArray *names = st->names_cache;
 
-	FhiGitAction git;
-	GPtrArray *hits = fhi_preview_parse_ex(copy, cwd, (const char *const *)names->pdata, &git);
+	FhiPreview *preview = fhi_preview_new(copy, cwd, (const char *const *)names->pdata);
+	GPtrArray *hits = preview->hits;
+	FhiGitAction git = preview->git;
 
 	/* `git commit` / `git push` do not name their files: ask git (see gitinfo.c) */
 	if (git.commit && !git.has_paths)
 		add_git_hits(hits, fhi_git_files(cwd, git.commit_all ? FHI_GIT_TRACKED : FHI_GIT_STAGED, on_git_ready, st), FHI_ROLE_CREATE);
 	if (git.push)
 		add_git_hits(hits, fhi_git_files(cwd, FHI_GIT_UNPUSHED, on_git_ready, st), FHI_ROLE_DEST);
+	GPtrArray *discards = g_ptr_array_new_with_free_func(g_free);
+	if (git.discard) add_discards(hits, fhi_git_files(cwd, FHI_GIT_TRACKED, on_git_ready, st), git.discard_all, discards);
+
+	sed_request(st, preview->sed);
+	preview->sed = NULL;   /* it is sed_request()'s now */
+	g_hash_table_remove_all(st->notes);
+	GHashTableIter it;
+	gpointer path, note;
+	g_hash_table_iter_init(&it, st->sed_notes);
+	while (g_hash_table_iter_next(&it, &path, &note)) g_hash_table_insert(st->notes, g_strdup(path), g_strdup(note));
+	for (guint i = 0; i < preview->renames->len; i++) {
+		FhiRename *r = preview->renames->pdata[i];
+		g_hash_table_insert(st->notes, g_strdup(r->from), g_strconcat("→ ", r->to, NULL));
+	}
+	warn_update(st, preview, discards);
+	g_ptr_array_unref(discards);
 
 	g_hash_table_remove_all(st->roles);
 	GString *key = g_string_new(NULL);
@@ -1040,7 +1214,7 @@ update_preview(State *st, const char *buffer)
 	refresh_all_rows(st);
 
 	g_string_free(key, TRUE);
-	g_ptr_array_unref(hits);
+	fhi_preview_free(preview);
 	g_free(cwd);
 }
 
@@ -1802,8 +1976,8 @@ run_in_shell(State *st, const char *line)
 }
 
 /* Who is in front of the terminal right now? */
-typedef enum { FG_OTHER, FG_SHELL, FG_VIM, FG_NANO, FG_PYTHON, FG_LLM } Foreground;
-static Foreground foreground_kind(State *st);
+typedef enum { FG_OTHER, FG_SHELL, FG_EDITOR, FG_PYTHON, FG_LLM } Foreground;
+static Foreground foreground_kind(State *st, FhiEditor **editor);
 
 /* Is this a file we would edit in a text editor? (source code, config, notes...) */
 static gboolean
@@ -1831,48 +2005,56 @@ is_text_file(GFile *file)
 	return ok;
 }
 
-/* `path` with the characters that are special on a vim command line escaped, like fnameescape() */
-static char *
-vim_escape(const char *path)
+/* Keys on their way into an editor, see fhi_editor_keys() */
+typedef struct {
+	State *st;
+	GtkWidget *terminal;
+	pid_t pid;
+	GPtrArray *keys;
+	guint next;
+} Typing;
+
+static void
+typing_free(gpointer p)
 {
-	GString *out = g_string_new(NULL);
-	for (const char *c = path; *c; c++) {
-		if (strchr(" \t*?[{`$\\%#'\"|!<", *c)) g_string_append_c(out, '\\');
-		g_string_append_c(out, *c);
-	}
-	return g_string_free(out, FALSE);
+	Typing *t = p;
+	g_object_unref(t->terminal);
+	g_ptr_array_unref(t->keys);
+	g_free(t);
+}
+
+static gboolean
+typing_step(gpointer user_data)
+{
+	Typing *t = user_data;
+	State *st = t->st;
+	/* still that program, in that tab? */
+	if (st->notebook == NULL || st->terminal != t->terminal || foreground_pid(st) != t->pid) return G_SOURCE_REMOVE;
+	type_into_terminal(st, t->keys->pdata[t->next++]);
+	return t->next < t->keys->len ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
 }
 
 /*
- * The editor (vim / nano) is in front and a text file was chosen in the list: save what
- * is being edited and open the chosen file in the same editor, as if you had typed it.
- * Returns FALSE if we can't do that safely (then the caller opens the file normally).
- *
- *   vim   Ctrl-\ Ctrl-N goes to normal mode from ANY mode (and from a half-typed ":").
- *         `:update | edit FILE`  writes only if there are changes. If writing fails (read-only
- *         file, no name) vim stops at the error and does NOT switch: nothing gets lost.
- *   nano  Ctrl-O Enter writes the buffer; Ctrl-R opens "insert file", Alt-F in that prompt
- *         means "into a new buffer" (switch between buffers with Alt-< and Alt->).
+ * An editor is in front and a text file was chosen in the list: open it there, as if you had
+ * typed it. How that goes is in editors.ini. Returns FALSE if it can't be done (then the caller
+ * opens the file normally).
  */
 static gboolean
-editor_open_file(State *st, Foreground fg, const char *path)
+editor_open_file(State *st, const FhiEditor *editor, const char *path)
 {
-	for (const char *c = path; *c; c++)
-		if ((unsigned char)*c < 0x20 || *c == 0x7f) return FALSE;   /* would be typed as keys */
-
-	GString *keys = g_string_new(NULL);
-	if (fg == FG_VIM) {
-		char *esc = vim_escape(path);
-		g_string_append_printf(keys, "\034\016:update | edit %s\r", esc);
-		g_free(esc);
-	} else if (fg == FG_NANO) {
-		g_string_append_printf(keys, "\017\r\022\033f%s\r", path);
-	} else {
-		g_string_free(keys, TRUE);
+	GPtrArray *keys = fhi_editor_keys(editor, path);
+	if (keys == NULL || keys->len == 0) {
+		if (keys) g_ptr_array_unref(keys);
 		return FALSE;
 	}
-	type_into_terminal(st, keys->str);
-	g_string_free(keys, TRUE);
+	Typing *t = g_new0(Typing, 1);
+	t->st = st;
+	t->terminal = g_object_ref(st->terminal);
+	t->pid = foreground_pid(st);
+	t->keys = keys;
+	/* tmux holds an Esc back for half a second, to see if it is Alt + the next key */
+	if (typing_step(t) == G_SOURCE_CONTINUE) g_timeout_add_full(G_PRIORITY_DEFAULT, tmux_mode(st) ? 700 : 150, typing_step, t, typing_free);
+	else typing_free(t);
 	gtk_widget_grab_focus(st->terminal);   /* you will want to keep typing in the editor */
 	return TRUE;
 }
@@ -2143,7 +2325,7 @@ picker_accept(State *st, GFileInfo *info)
  *   - directory -> make the terminal cd into it (the list follows by itself,
  *                  through on_cwd_changed, once the next prompt appears)
  *   - archive   -> type the command that extracts it, for you to finish
- *   - text file while vim / nano is open -> save, and continue in that file
+ *   - text file while an editor (vim, nano, micro...) is open -> continue in that file
  *   - file      -> open it with the default application
  * With `FHI --pick`, any file (--directory: folder) -> that is the one: hand it over and quit.
  */
@@ -2185,9 +2367,12 @@ on_row_activated(GtkListView *view, guint position, gpointer user_data)
 		} else if (fhi_archive_is(g_file_info_get_name(info)) && g_file_peek_path(file) != NULL) {
 			type_extract_command(st, g_file_peek_path(file));
 		} else {
-			Foreground fg = foreground_kind(st);
-			char *path = (fg == FG_VIM || fg == FG_NANO) && is_text_file(file) ? g_file_get_path(file) : NULL;
-			if (path && editor_open_file(st, fg, path)) {
+			FhiEditor *editor = NULL;
+			foreground_kind(st, &editor);
+			char *path = editor && is_text_file(file) ? g_file_get_path(file) : NULL;
+			gboolean opened = path && editor_open_file(st, editor, path);
+			fhi_editor_free(editor);
+			if (opened) {
 				/* done: the editor took over */
 			} else {
 				char *uri = g_file_get_uri(file);
@@ -2205,9 +2390,25 @@ on_row_activated(GtkListView *view, guint position, gpointer user_data)
 	g_object_unref(info);
 }
 
-static Foreground
-foreground_kind(State *st)
+/* Does the program in front read single keys? Then what we send it are not commands for the shell. */
+static gboolean
+foreground_is_raw(State *st)
 {
+	if (tmux_mode(st)) {   /* the pane's own terminal, not the one tmux runs in */
+		int fd = open(st->tmux_tty, O_RDONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+		gboolean raw = fhi_editor_tty_is_raw(fd);
+		if (fd >= 0) close(fd);
+		return raw;
+	}
+	VtePty *pty = vte_terminal_get_pty(VTE_TERMINAL(st->terminal));
+	return pty && fhi_editor_tty_is_raw(vte_pty_get_fd(pty));
+}
+
+/* `editor` (may be NULL) gets the editor if it is one; free it with fhi_editor_free() */
+static Foreground
+foreground_kind(State *st, FhiEditor **editor)
+{
+	if (editor) *editor = NULL;
 	pid_t pgid = foreground_pid(st);
 	if (pgid <= 0) return FG_OTHER;
 	if (pgid == effective_shell_pid(st)) return st->unsupported_shell ? FG_OTHER : FG_SHELL;
@@ -2216,16 +2417,17 @@ foreground_kind(State *st)
 	if (comm == NULL) return FG_OTHER;
 
 	Foreground kind = FG_OTHER;
-	static const char *const vims[] = { "vim", "nvim", "vi", "view", "gvim", "vimx", "nvi", "ex" };
-	for (guint i = 0; i < G_N_ELEMENTS(vims); i++)
-		if (g_str_has_prefix(comm, vims[i]) && (comm[strlen(vims[i])] == '\0' || comm[strlen(vims[i])] == '.'))
-			kind = FG_VIM;   /* also vim.basic, vim.tiny */
-	if (strcmp(comm, "nano") == 0 || strcmp(comm, "rnano") == 0) kind = FG_NANO;
-	if (g_str_has_prefix(comm, "python") || g_str_has_prefix(comm, "ipython") ||
+	gboolean raw = foreground_is_raw(st);
+	FhiEditor *ed = raw ? fhi_editor_known(pgid) : NULL;
+	if (ed) kind = FG_EDITOR;
+	else if (g_str_has_prefix(comm, "python") || g_str_has_prefix(comm, "ipython") ||
 	    g_str_has_prefix(comm, "bpython") || g_str_has_prefix(comm, "ptpython"))
 		kind = FG_PYTHON;
 	g_free(comm);
 	if (kind == FG_OTHER && fhi_llm_detect(pgid)) kind = FG_LLM;   /* claude, codex, aider... */
+	if (kind == FG_OTHER && raw && st->ssh == NULL && (ed = fhi_editor_detect(pgid)) != NULL) kind = FG_EDITOR;
+	if (editor) *editor = ed;
+	else fhi_editor_free(ed);
 	return kind;
 }
 
@@ -2266,8 +2468,7 @@ paste_from_clipboard(State *st)
 /*
  * Shift+Enter: put the highlighted file's path where the program in the terminal wants it.
  *   shell   -> quoted for the shell, with a space after it, typed as keys
- *   vim     -> the plain path, pasted (bracketed paste: lands in the text in any mode)
- *   nano    -> the plain path, pasted
+ *   editors -> the plain path, pasted (bracketed paste: in vim it lands in the text in any mode)
  *   python  -> a quoted string literal 'path', pasted
  *   AI assistant (claude, codex...) -> `@relative/path ` where it has @-mentions, else the path
  * Any other program in front: do nothing, we would only type garbage into it.
@@ -2275,7 +2476,7 @@ paste_from_clipboard(State *st)
 static void
 paste_paths(State *st, GPtrArray *paths /* taken */)
 {
-	Foreground fg = foreground_kind(st);
+	Foreground fg = foreground_kind(st, NULL);
 	if (fg == FG_OTHER) {
 		g_ptr_array_unref(paths);
 		return;
@@ -2319,7 +2520,7 @@ paste_paths(State *st, GPtrArray *paths /* taken */)
 			g_free(lit);
 		}
 		vte_terminal_paste_text(term, text->str);
-	} else {   /* vim / nano: one path per line */
+	} else {   /* an editor: one path per line */
 		for (guint i = 0; i < paths->len; i++)
 			g_string_append_printf(text, "%s%s", i ? "\n" : "", (char *)paths->pdata[i]);
 		vte_terminal_paste_text(term, text->str);
@@ -2348,7 +2549,7 @@ chosen_paths(State *st)
 static void
 paste_selected_path(State *st)
 {
-	if (foreground_kind(st) == FG_OTHER) return;
+	if (foreground_kind(st, NULL) == FG_OTHER) return;
 	paste_paths(st, chosen_paths(st));
 	marks_clear(st);   /* done with them: no need to unmark by hand */
 }
@@ -2547,7 +2748,9 @@ check_shell_support(gpointer user_data)
 
 	pid_t pid = foreground_pid(st);
 	char *comm = foreground_comm(st);
-	const char *bad = (comm && is_unsupported_shell(comm)) ? comm : NULL;
+	/* a script that is an app (see apps.c) is no shell anyone types in */
+	gboolean app = g_object_get_data(G_OBJECT(st->terminal), "fhi-app") != NULL;
+	const char *bad = (comm && !app && is_unsupported_shell(comm)) ? comm : NULL;
 
 	if (g_strcmp0(bad, st->unsupported_shell) != 0) {
 		g_free(st->unsupported_shell);
@@ -2649,9 +2852,46 @@ tabs_update_bar(State *st)
 	gtk_notebook_set_show_tabs(GTK_NOTEBOOK(st->notebook), gtk_notebook_get_n_pages(GTK_NOTEBOOK(st->notebook)) > 1);
 }
 
+static void menu_set_open(State *st, gboolean open);
+static void show_folder_path(State *st, const char *dir);
+
+static void
+on_link_opened(GObject *source, GAsyncResult *res, gpointer user_data)
+{
+	State *st = user_data;
+	GError *error = NULL;
+	if (g_app_info_launch_default_for_uri_finish(res, &error)) return;
+	if (st->notebook) show_status(st, error->message);
+	g_error_free(error);
+}
+
+/* Ctrl+click on a link in the terminal */
+static void
+on_link(const char *uri, gpointer user_data)
+{
+	State *st = user_data;
+	if (g_ascii_strncasecmp(uri, "file:", 5) == 0) {
+		char *host = NULL;
+		char *path = g_filename_from_uri(uri, &host, NULL);
+		gboolean here = path && (host == NULL || *host == '\0' || g_ascii_strcasecmp(host, "localhost") == 0 ||
+		                         g_ascii_strcasecmp(host, g_get_host_name()) == 0);
+		gboolean there = here && g_file_test(path, G_FILE_TEST_EXISTS);
+		gboolean dir = there && g_file_test(path, G_FILE_TEST_IS_DIR);
+		if (path && !here) show_status(st, "That file is on another computer");
+		else if (!there) show_status(st, "That file does not exist");
+		else if (dir && !st->picker) show_folder_path(st, path);
+		g_free(path);
+		g_free(host);
+		if (!there || dir) return;
+	}
+	GdkAppLaunchContext *ctx = gdk_display_get_app_launch_context(gtk_widget_get_display(st->window));
+	g_app_info_launch_default_for_uri_async(uri, G_APP_LAUNCH_CONTEXT(ctx), NULL, on_link_opened, st);
+	g_object_unref(ctx);
+}
+
 /* A new tab, starting in `cwd` (NULL = home). `select`: bring it to the front.
  * `run`: a command instead of zsh, normally NULL. */
-static void
+static GtkWidget *
 tab_new(State *st, const char *cwd, gboolean select, char **run)
 {
 	GtkNotebook *nb = GTK_NOTEBOOK(st->notebook);
@@ -2662,6 +2902,7 @@ tab_new(State *st, const char *cwd, gboolean select, char **run)
 	g_signal_connect(terminal, "current-directory-uri-changed", G_CALLBACK(on_cwd_changed), st);
 	/* The command being typed arrives through the terminal title (see zsh/.zshrc) */
 	g_signal_connect(terminal, "window-title-changed", G_CALLBACK(on_title_changed), st);
+	fhi_links_attach(VTE_TERMINAL(terminal), on_link, st);
 
 	if (cwd == NULL) cwd = g_get_home_dir();
 	GtkWidget *label = gtk_label_new(NULL);
@@ -2683,6 +2924,30 @@ tab_new(State *st, const char *cwd, gboolean select, char **run)
 		gtk_notebook_set_current_page(nb, num);
 		gtk_widget_grab_focus(terminal);
 	}
+	return terminal;
+}
+
+/* A tab with one of the apps of apps.c in it (an editor, a script...) */
+static void
+app_tab_title(State *st, GtkWidget *terminal, const char *title)
+{
+	g_object_set_data(G_OBJECT(terminal), "fhi-app", GINT_TO_POINTER(1));
+	char *valid = g_utf8_make_valid(title, -1);
+	gtk_notebook_set_tab_label_text(GTK_NOTEBOOK(st->notebook), terminal, valid);
+	g_free(valid);
+}
+
+/* `FHI --run <app> <files>` was started somewhere: a text file was double-clicked, say */
+static void
+on_run_call(const char *app, const char *const *uris, const char *token, gpointer user_data)
+{
+	State *st = user_data;
+	FhiAppRun *run = fhi_app_run_new(app, uris);
+	menu_set_open(st, FALSE);
+	app_tab_title(st, tab_new(st, run->cwd, TRUE, run->argv), run->title);
+	fhi_app_run_free(run);
+	if (token[0]) gtk_window_set_startup_id(GTK_WINDOW(st->window), token);   /* Wayland: may we come to the front? */
+	gtk_window_present(GTK_WINDOW(st->window));
 }
 
 /* The tab in front changed (clicked, Ctrl+PageUp/Down, one was closed): everything follows it */
@@ -4766,14 +5031,17 @@ apply_theme(State *st)
 	             fhi_theme_is_dark(t, st->system_dark), NULL);
 
 	/* style sheet: row highlight colors + info bar font */
-	char *col[4];
-	for (int i = 0; i < 4; i++) col[i] = rgb_css(&t->col[TC_TOUCH + i]);
+	char *col[5];
+	for (int i = 0; i < 5; i++) col[i] = rgb_css(&t->col[TC_TOUCH + i]);
 	char *css = g_strdup_printf(
 	    ".fhi-row    { padding: 2px 6px; border-radius: 4px; }"
 	    ".fhi-touch  { background: alpha(%s, 0.30); }"
 	    ".fhi-create { background: alpha(%s, 0.40); }"
 	    ".fhi-dest   { background: alpha(%s, 0.40); }"
 	    ".fhi-remove { background: alpha(%s, 0.40); }"
+	    ".fhi-overwrite { background: alpha(%s, 0.45); }"
+	    ".fhi-warn   { font-size: 9pt; font-weight: bold; padding: 4px 8px; background: alpha(%s, 0.30); }"
+	    ".fhi-sed    { font-family: monospace; font-size: 8pt; padding: 4px 8px; }"
 	    ".fhi-llm-new { background: alpha(%s, 0.55); }"
 	    ".fhi-llm-mod { background: alpha(%s, 0.45); }"
 	    ".fhi-marked { box-shadow: inset 4px 0 0 currentColor; background-image: linear-gradient(alpha(currentColor, 0.14), alpha(currentColor, 0.14)); }"
@@ -4802,7 +5070,7 @@ apply_theme(State *st)
 	    ".fhi-square, .fhi-square > border, .fhi-square scrolledwindow { border-radius: 0; }"
 	    ".fhi-sort   { font-size: 8pt; opacity: 0.5; padding: 4px 8px; }"
 	    ".fhi-swatch { min-width: 14px; min-height: 14px; border-radius: 3px; }",
-	    col[0], col[1], col[2], col[3], col[1], col[0], c->info_font);
+	    col[0], col[1], col[2], col[3], col[4], col[4], col[1], col[0], c->info_font);
 	gboolean composited = display_composited();
 	char *themecss = fhi_theme_css(t, composited);   /* after ours: same rule, last one wins */
 	char *all = g_strconcat(css, themecss, NULL);
@@ -4810,7 +5078,7 @@ apply_theme(State *st)
 	g_free(all);
 	g_free(themecss);
 	g_free(css);
-	for (int i = 0; i < 4; i++) g_free(col[i]);
+	for (int i = 0; i < 5; i++) g_free(col[i]);
 
 	/* The class is only there while the window really is see-through */
 	if (fhi_theme_is_transparent(t, composited)) gtk_widget_add_css_class(st->window, "fhi-transparent");
@@ -5256,7 +5524,7 @@ static const char user_css_template[] =
 	" *\n"
 	" * FHI's own classes:\n"
 	" *   .fhi-row       a row of the file list      .fhi-icon     its file icon\n"
-	" *   .fhi-touch .fhi-create .fhi-dest .fhi-remove   command preview highlights\n"
+	" *   .fhi-touch .fhi-create .fhi-dest .fhi-overwrite .fhi-remove   command preview highlights\n"
 	" *   .fhi-info      the info bar under the list .fhi-sort     the sort hint\n"
 	" *   .fhi-menu      the menu panel              .fhi-key      keys in the cheat sheet\n"
 	" *   .fhi-sshcard   the SSH session card        .fhi-unsupported  the \"bash is not supported\" note\n"
@@ -5453,7 +5721,7 @@ build_theme_page(State *st, GtkWidget *stack)
 
 	/* --- command preview --- */
 	section_label(page, "Command preview highlights");
-	for (int i = TC_TOUCH; i <= TC_REMOVE; i++) gtk_box_append(GTK_BOX(page), theme_color_row(st, i));
+	for (int i = TC_TOUCH; i <= TC_OVERWRITE; i++) gtk_box_append(GTK_BOX(page), theme_color_row(st, i));
 
 	GtkWidget *reset = gtk_button_new_with_label("Reset to defaults");
 	gtk_widget_set_margin_top(reset, 6);
@@ -5496,14 +5764,15 @@ build_cheat_page(State *st, GtkWidget *stack)
 		{ "Shift + ←", "Move to the file list" },
 		{ "Shift + →", "Move to the terminal" },
 		{ "↑  ↓", "Move through the files (file list)" },
-		{ "Enter", "Open the file, or cd into the folder; your typed command is kept. In vim / nano a text file is opened there instead, after saving the current one (file list)" },
+		{ "Enter", "Open the file, or cd into the folder; your typed command is kept. With an editor (vim, nano, micro, ...) in front, a text file is opened there instead (file list)" },
 		{ "↑  ↓ or the mouse", "On an image or video: shows a small preview of it (file list; can be turned off under File info bar)" },
 		{ "→ / ←", "Open / close the highlighted folder or archive in place (file list)" },
 		{ "Enter on an archive", "Types the command that extracts it; add the destination and press Enter" },
 		{ "Backspace", "Go up one folder (cd ..) (file list)" },
 		{ "Space", "Mark / unmark the file (file list). Shift + Enter then pastes all marked files, and dragging one drags them all. Ctrl + A marks everything shown, Esc clears the marks (they also clear after a paste or drop)" },
-		{ "Shift + Enter", "Paste the file's path into the terminal: quoted for the shell, plain in vim / nano, a string in python, @file for AI assistants (file list)" },
+		{ "Shift + Enter", "Paste the file's path into the terminal: quoted for the shell, plain in text editors, a string in python, @file for AI assistants (file list)" },
 		{ "Ctrl + Shift + C / V", "Copy the terminal selection / paste into the terminal" },
+		{ "Ctrl + click", "Open a link in the terminal" },
 		{ "Ctrl + Shift + T / W", "New tab / close the tab (its shell ends)" },
 		{ "Ctrl + PageUp / PageDown", "Previous / next tab (also Ctrl + Tab)" },
 		{ "Double click", "Same as Enter" },
@@ -5528,10 +5797,10 @@ build_cheat_page(State *st, GtkWidget *stack)
 	gtk_label_set_xalign(GTK_LABEL(hl), 0);
 	gtk_widget_add_css_class(hl, "dim-label");
 	gtk_box_append(GTK_BOX(page), hl);
-	const char *const classes[] = { "fhi-touch", "fhi-create", "fhi-dest", "fhi-remove" };
+	const char *const classes[] = { "fhi-touch", "fhi-create", "fhi-dest", "fhi-overwrite", "fhi-remove" };
 	const char *const meaning[] = { "mentioned / modified", "will be created",
-	                                "destination of mv / cp / ln", "will be deleted" };
-	for (int i = 0; i < 4; i++) {
+	                                "destination of mv / cp / ln", "will be overwritten", "will be deleted" };
+	for (guint i = 0; i < G_N_ELEMENTS(classes); i++) {
 		GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
 		GtkWidget *swatch = gtk_label_new(NULL);
 		gtk_widget_add_css_class(swatch, "fhi-swatch");
@@ -5873,6 +6142,8 @@ activate(GtkApplication *app, gpointer user_data)
 	if (args->pick) st->picker = args;
 	st->notebook = gtk_notebook_new();   /* the tabs; see tab_new() */
 	g_object_add_weak_pointer(G_OBJECT(st->notebook), (gpointer *)&st->notebook);   /* NULL once the window is gone */
+	st->notes = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	st->sed_notes = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	st->roles = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 	st->llm_act = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	st->marked = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
@@ -6042,6 +6313,19 @@ activate(GtkApplication *app, gpointer user_data)
 	gtk_label_set_wrap_mode(GTK_LABEL(st->status_label), PANGO_WRAP_WORD_CHAR);
 	gtk_widget_add_css_class(st->status_label, "fhi-status");
 	gtk_widget_set_visible(st->status_label, FALSE);
+	st->sed_label = gtk_label_new(NULL);   /* what a typed sed changes */
+	gtk_label_set_xalign(GTK_LABEL(st->sed_label), 0);
+	gtk_label_set_ellipsize(GTK_LABEL(st->sed_label), PANGO_ELLIPSIZE_END);
+	gtk_widget_add_css_class(st->sed_label, "fhi-sed");
+	gtk_widget_set_visible(st->sed_label, FALSE);
+	gtk_box_append(GTK_BOX(left), st->sed_label);
+	st->warn_label = gtk_label_new(NULL);   /* "Overwrites a.txt" */
+	gtk_label_set_xalign(GTK_LABEL(st->warn_label), 0);
+	gtk_label_set_wrap(GTK_LABEL(st->warn_label), TRUE);
+	gtk_label_set_wrap_mode(GTK_LABEL(st->warn_label), PANGO_WRAP_WORD_CHAR);
+	gtk_widget_add_css_class(st->warn_label, "fhi-warn");
+	gtk_widget_set_visible(st->warn_label, FALSE);
+	gtk_box_append(GTK_BOX(left), st->warn_label);
 	gtk_box_append(GTK_BOX(left), st->status_label);
 	gtk_box_append(GTK_BOX(left), bottom);
 	g_signal_connect(selection, "notify::selected-item", G_CALLBACK(on_selection_changed), st);
@@ -6078,7 +6362,8 @@ activate(GtkApplication *app, gpointer user_data)
 	GtkNotebook *nb = GTK_NOTEBOOK(st->notebook);
 	gtk_notebook_set_scrollable(nb, TRUE);
 	gtk_notebook_set_show_border(nb, FALSE);
-	tab_new(st, start, FALSE, args->command);
+	GtkWidget *first_tab = tab_new(st, start, FALSE, args->command);
+	if (args->run_app) app_tab_title(st, first_tab, args->title);
 	gtk_widget_add_controller(st->notebook, files_drop_target(st, G_CALLBACK(on_terminal_drop), FALSE));
 	GtkWidget *plus = gtk_button_new_from_icon_name("list-add-symbolic");
 	gtk_button_set_has_frame(GTK_BUTTON(plus), FALSE);
@@ -6109,10 +6394,12 @@ activate(GtkApplication *app, gpointer user_data)
 		gtk_widget_grab_focus(st->list_view);   /* that is where the file gets selected */
 	}
 
+	if (args->run_app) gtk_widget_grab_focus(st->terminal);
+
 	/* From now on, `FHI <folder>` and "Show in folder" come to this window. `FHI -e` is a
 	 * one-off for a program, not a place to open folders, and so is `FHI --pick`. */
-	if (args->command == NULL && !args->pick) {
-		fhi_calls_listen(on_open_call, st);
+	if ((args->command == NULL || args->run_app) && !args->pick) {
+		fhi_calls_listen(on_open_call, on_run_call, st);
 		g_signal_connect(window, "notify::is-active", G_CALLBACK(on_window_active), NULL);
 	}
 }
@@ -6124,6 +6411,21 @@ main(int argc, char *argv[])
 	int status;
 	if (!fhi_args_parse(argc, argv, &args, &status)) return status;
 	if (args.service) return fhi_calls_serve();
+	if (args.app_verb) return fhi_apps_main(&args);
+	if (args.run_app) {   /* a terminal program that the desktop opens files with, see apps.c */
+		FhiAppRun *run = fhi_app_run_new(args.run_app, (const char *const *)args.uris);
+		if (run->where == FHI_APP_BACKGROUND) {
+			if (chdir(run->cwd) == 0) execv(run->argv[0], run->argv);
+			g_printerr("FHI: could not start %s\n", run->argv[0]);
+			return 1;
+		}
+		if (run->where == FHI_APP_TAB && fhi_calls_hand_over(&args)) return 0;
+		args.command = run->argv;   /* no window yet (or a new one is wanted): here it is */
+		args.workdir = run->cwd;
+		args.title = run->title;
+		g_clear_pointer(&args.uris, g_strfreev);
+		args.uris = g_new0(char *, 1);
+	}
 	/* A folder to show: let the open window do it, if there is one */
 	if (args.uris[0] && !args.new_window && !args.pick && !args.command && !args.workdir && fhi_calls_hand_over(&args)) return 0;
 
