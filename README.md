@@ -4,7 +4,7 @@
 the folder you're in and highlights the files the command you're typing would affect, before you
 press Enter.
 
-> **Beta (0.1.10):** usable, but little tested outside the author's machine.
+> **Beta (0.1.11):** usable, but little tested outside the author's machine.
 
 ## Features
 

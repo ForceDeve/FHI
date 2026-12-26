@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.11 - 2026-12-26
+
+### Changed
+- **Watching an AI assistant's files costs next to nothing.** Instead of going through the project every second, FHI
+  lets the kernel say what changed: 0.02% of a processor core instead of 3.6% in a big folder, and files light up
+  within half a second instead of one.
+
 ## 0.1.10 - 2026-12-24
 
 ### Added

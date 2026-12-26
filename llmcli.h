@@ -61,8 +61,9 @@ typedef void (*FhiLlmWatchFunc)(const char *root, GPtrArray *changes, gpointer u
 
 /*
  * The first poll takes a snapshot of `root` (the baseline); every later poll reports what
- * differs from the previous one. The folder is scanned in a background thread, so poll
- * as often as you like: a poll while the last scan is still running does nothing.
+ * differs from the previous one. The kernel says what changed, and it's looked at in a
+ * background thread, so poll as often as you like: a poll with nothing new, or while the
+ * last scan is still running, does nothing.
  * Folders like .git, node_modules and build output are skipped, and huge trees are cut off.
  */
 FhiLlmWatch *fhi_llm_watch_new(const char *root, FhiLlmWatchFunc func, gpointer user_data);

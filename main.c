@@ -2910,8 +2910,8 @@ llm_update(State *st, pid_t pid, gboolean shell_in_front)
 	}
 	gtk_widget_set_visible(st->llm_label, st->llm != NULL);
 
+	if (st->llm_watch) fhi_llm_watch_poll(st->llm_watch);
 	if (st->llm_watch && (st->llm_tick++ % 2 == 0)) {   /* every second */
-		fhi_llm_watch_poll(st->llm_watch);
 		/* Polling fallback for the top level: normally GTK's folder monitor shows new files by
 		 * itself, but if it misses something, compare with the disk and reload (cheap). */
 		if (st->resync_timer == 0) resync_directory(st);

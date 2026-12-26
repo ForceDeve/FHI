@@ -8,7 +8,10 @@
 
 #include <gio/gio.h>
 #include <dirent.h>
+#include <errno.h>
+#include <poll.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -205,7 +208,13 @@ fhi_llm_format_path(const FhiLlmTool *tool, const char *path, gboolean is_dir, c
 /* Watching a project                                                         */
 /* ======================================================================== */
 
+/*
+ * The first look walks the whole tree. From then on the kernel says which names changed
+ * (inotify) and only those are looked at, so a quiet project costs nothing. Where it can't
+ * (no watches left, the folder itself was moved), the tree is walked again every second.
+ */
 #define SCAN_MAX_ENTRIES 8000
+#define WALK_EVERY       (900 * G_TIME_SPAN_MILLISECOND)
 #define MAX_CHANGES      300
 
 typedef struct {
@@ -219,15 +228,19 @@ struct FhiLlmWatch {
 	gboolean dead;             /* the owner let go: do not call back */
 	gboolean busy;             /* a scan is running */
 	char *root;
-	GHashTable *prev;          /* last snapshot (relative path -> Entry), NULL before the first scan */
 	FhiLlmWatchFunc func;
 	gpointer user_data;
+	gint64 walked;             /* when the last scan started */
+	/* only the running scan touches these (there is never more than one) */
+	GHashTable *prev;          /* last snapshot (relative path -> Entry), NULL before the first scan */
+	int fd;                    /* inotify, -1: walk the tree every time */
+	gboolean no_events;        /* it didn't work out here: don't try again */
+	GHashTable *wd_dir;        /* watch number -> folder (relative path, "" is the root) */
+	GHashTable *dir_wd;        /* and back */
 };
 
 typedef struct {
 	FhiLlmWatch *w;
-	GHashTable *prev;          /* our reference to the snapshot to compare with, may be NULL */
-	GHashTable *now;
 	GPtrArray *changes;
 } ScanJob;
 
@@ -250,17 +263,75 @@ cmp_str(gconstpointer a, gconstpointer b)
 	return strcmp(*(const char *const *)a, *(const char *const *)b);
 }
 
-/* Snapshot of `root`, breadth first so a cut-off tree still has its top levels */
 static GHashTable *
-scan_tree(const char *root)
+snapshot_new(void)
 {
-	GHashTable *snap = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	return g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+}
+
+/* Stop using events; the next scans walk the tree */
+static void
+events_off(FhiLlmWatch *w)
+{
+	if (w->fd >= 0) close(w->fd);
+	w->fd = -1;
+	g_clear_pointer(&w->wd_dir, g_hash_table_unref);
+	g_clear_pointer(&w->dir_wd, g_hash_table_unref);
+}
+
+static void
+events_on(FhiLlmWatch *w)
+{
+	events_off(w);
+	if (w->no_events) return;
+	w->fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+	if (w->fd < 0) {
+		w->no_events = TRUE;
+		return;
+	}
+	w->wd_dir = g_hash_table_new_full(NULL, NULL, NULL, g_free);
+	w->dir_wd = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+}
+
+static void
+watch_dir(FhiLlmWatch *w, const char *rel, const char *abs)
+{
+	if (w->fd < 0) return;
+	int wd = inotify_add_watch(w->fd, abs, IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_MODIFY | IN_ATTRIB |
+	                           IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR | IN_DONT_FOLLOW);
+	if (wd >= 0) {
+		g_hash_table_replace(w->wd_dir, GINT_TO_POINTER(wd), g_strdup(rel));
+		g_hash_table_replace(w->dir_wd, g_strdup(rel), GINT_TO_POINTER(wd));
+	} else if ((errno != ENOENT && errno != ENOTDIR && errno != EACCES) || rel[0] == '\0') {
+		w->no_events = TRUE;   /* no watches left (ENOSPC): half a tree watched would miss changes */
+		events_off(w);
+	}
+}
+
+static Entry *
+entry_read(const char *abs)
+{
+	struct stat sb;
+	if (lstat(abs, &sb) != 0) return NULL;
+	Entry *en = g_new(Entry, 1);
+	en->dir = S_ISDIR(sb.st_mode);
+	en->mtime = (gint64)sb.st_mtim.tv_sec * 1000000000 + sb.st_mtim.tv_nsec;
+	en->size = sb.st_size;
+	return en;
+}
+
+/* Everything below the folder `top` ("" is the root) into `snap`, breadth first so a cut-off
+ * tree still has its top levels. Each folder is watched before it's read: nothing slips between. */
+static void
+scan_tree(FhiLlmWatch *w, const char *top, GHashTable *snap)
+{
 	GQueue todo = G_QUEUE_INIT;
-	g_queue_push_tail(&todo, g_strdup(""));
+	g_queue_push_tail(&todo, g_strdup(top));
 
 	while (!g_queue_is_empty(&todo) && g_hash_table_size(snap) < SCAN_MAX_ENTRIES) {
 		char *rel = g_queue_pop_head(&todo);
-		char *abs = rel[0] ? g_build_filename(root, rel, NULL) : g_strdup(root);
+		char *abs = rel[0] ? g_build_filename(w->root, rel, NULL) : g_strdup(w->root);
+		watch_dir(w, rel, abs);
 		DIR *d = opendir(abs);
 		if (d) {
 			GPtrArray *names = g_ptr_array_new_with_free_func(g_free);
@@ -274,21 +345,13 @@ scan_tree(const char *root)
 
 			for (guint i = 0; i < names->len && g_hash_table_size(snap) < SCAN_MAX_ENTRIES; i++) {
 				const char *name = names->pdata[i];
-				char *child = rel[0] ? g_strconcat(rel, "/", name, NULL) : g_strdup(name);
 				char *full = g_build_filename(abs, name, NULL);
-				struct stat sb;
-				if (lstat(full, &sb) != 0) {
-					g_free(child);
-					g_free(full);
-					continue;
-				}
-				Entry *en = g_new(Entry, 1);
-				en->dir = S_ISDIR(sb.st_mode);
-				en->mtime = (gint64)sb.st_mtim.tv_sec * 1000000000 + sb.st_mtim.tv_nsec;
-				en->size = sb.st_size;
-				g_hash_table_replace(snap, child, en);
-				if (en->dir && !skip_dir(name)) g_queue_push_tail(&todo, g_strdup(child));
+				Entry *en = entry_read(full);
 				g_free(full);
+				if (en == NULL) continue;
+				char *child = rel[0] ? g_strconcat(rel, "/", name, NULL) : g_strdup(name);
+				if (en->dir && !skip_dir(name)) g_queue_push_tail(&todo, g_strdup(child));
+				g_hash_table_replace(snap, child, en);
 			}
 			g_ptr_array_unref(names);
 		}
@@ -296,7 +359,6 @@ scan_tree(const char *root)
 		g_free(rel);
 	}
 	g_queue_clear_full(&todo, g_free);
-	return snap;
 }
 
 static void
@@ -308,37 +370,186 @@ change_free(gpointer p)
 }
 
 static void
+add_change(GPtrArray *changes, const char *path, gboolean created, gboolean removed)
+{
+	if (changes->len >= MAX_CHANGES) return;
+	FhiLlmChange *c = g_new0(FhiLlmChange, 1);
+	c->path = g_strdup(path);
+	c->created = created;
+	c->removed = removed;
+	g_ptr_array_add(changes, c);
+}
+
+static void
+compare(GHashTable *before, GHashTable *after, GPtrArray *changes)
+{
+	GHashTableIter it;
+	gpointer k, v;
+	g_hash_table_iter_init(&it, after);
+	while (g_hash_table_iter_next(&it, &k, &v)) {
+		const Entry *now = v;
+		const Entry *old = g_hash_table_lookup(before, k);
+		/* a folder's own mtime changes whenever something in it does: only its birth counts */
+		gboolean edited = old && !now->dir && (old->mtime != now->mtime || old->size != now->size);
+		if (old == NULL || edited) add_change(changes, k, old == NULL, FALSE);
+	}
+	/* things that disappeared */
+	g_hash_table_iter_init(&it, before);
+	while (g_hash_table_iter_next(&it, &k, NULL))
+		if (!g_hash_table_contains(after, k)) add_change(changes, k, FALSE, TRUE);
+}
+
+/* The whole tree, and compare it with last time */
+static void
+walk(FhiLlmWatch *w, GPtrArray *changes)
+{
+	GHashTable *now = snapshot_new();
+	events_on(w);
+	scan_tree(w, "", now);
+	if (w->prev) {
+		compare(w->prev, now, changes);
+		g_hash_table_unref(w->prev);
+	}
+	w->prev = now;
+}
+
+/* The names that changed since last time: path -> whether it came, went or was replaced
+ * (else only what's in it changed). NULL: the kernel lost track, walk the tree. */
+static GHashTable *
+events_read(FhiLlmWatch *w)
+{
+	GHashTable *touched = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	char buf[16384] __attribute__((aligned(__alignof__(struct inotify_event))));
+	ssize_t n;
+	while ((n = read(w->fd, buf, sizeof buf)) > 0 || (n < 0 && errno == EINTR)) {
+		const struct inotify_event *ev;
+		for (char *p = buf; n > 0 && p < buf + n; p += sizeof *ev + ev->len) {
+			ev = (const struct inotify_event *)p;
+			const char *dir = g_hash_table_lookup(w->wd_dir, GINT_TO_POINTER(ev->wd));
+			gboolean root_gone = dir && dir[0] == '\0' && (ev->mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_UNMOUNT));
+			if (root_gone) w->no_events = TRUE;
+			if (root_gone || (ev->mask & IN_Q_OVERFLOW)) {
+				g_hash_table_unref(touched);
+				return NULL;
+			}
+			if (dir == NULL || ev->len == 0) continue;
+			gboolean moved = (ev->mask & (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO)) != 0;
+			if (!moved && (ev->mask & IN_ISDIR)) continue;
+			char *path = dir[0] ? g_strconcat(dir, "/", ev->name, NULL) : g_strdup(ev->name);
+			if (moved || !g_hash_table_contains(touched, path)) g_hash_table_replace(touched, path, GINT_TO_POINTER(moved));
+			else g_free(path);
+		}
+	}
+	return touched;
+}
+
+static gboolean
+is_below(const char *path, const char *dir, gsize len)
+{
+	return strncmp(path, dir, len) == 0 && path[len] == '/';
+}
+
+/* Take `path`, and what's below it, out of the snapshot into `before`, and stop watching it */
+static void
+take_out(FhiLlmWatch *w, const char *path, GHashTable *before)
+{
+	gpointer k, v;
+	if (!g_hash_table_steal_extended(w->prev, path, &k, &v)) return;
+	gboolean dir = ((Entry *)v)->dir;
+	g_hash_table_replace(before, k, v);
+	if (!dir) return;
+
+	gsize len = strlen(path);
+	GHashTableIter it;
+	g_hash_table_iter_init(&it, w->prev);
+	while (g_hash_table_iter_next(&it, &k, &v))
+		if (is_below(k, path, len)) {
+			g_hash_table_iter_steal(&it);
+			g_hash_table_replace(before, k, v);
+		}
+	g_hash_table_iter_init(&it, w->dir_wd);
+	while (g_hash_table_iter_next(&it, &k, &v))
+		if (strcmp(k, path) == 0 || is_below(k, path, len)) {
+			inotify_rm_watch(w->fd, GPOINTER_TO_INT(v));   /* fails if it was deleted: gone already */
+			g_hash_table_remove(w->wd_dir, v);
+			g_hash_table_iter_remove(&it);
+		}
+}
+
+/* Is the folder `path` is in one we know (it may have been deleted since)? */
+static gboolean
+parent_known(FhiLlmWatch *w, const char *path, GHashTable *after)
+{
+	const char *slash = strrchr(path, '/');
+	if (slash == NULL) return TRUE;
+	char *parent = g_strndup(path, slash - path);
+	const Entry *en = g_hash_table_lookup(after, parent);
+	if (en == NULL) en = g_hash_table_lookup(w->prev, parent);
+	g_free(parent);
+	return en && en->dir;
+}
+
+/* Look only at what the kernel says has changed */
+static void
+follow(FhiLlmWatch *w, GPtrArray *changes)
+{
+	GHashTable *touched = events_read(w);
+	if (touched == NULL) {
+		walk(w, changes);
+		return;
+	}
+	GHashTable *before = snapshot_new(), *after = snapshot_new();
+	GPtrArray *paths = g_hash_table_get_keys_as_ptr_array(touched);
+	g_ptr_array_sort(paths, cmp_str);   /* a folder before what's in it */
+
+	/* First everything old goes, then the new is read: a renamed folder keeps its watch
+	 * number, so its old name must be forgotten before the new one is watched. */
+	for (guint i = 0; i < paths->len; i++)
+		if (g_hash_table_lookup(touched, paths->pdata[i])) take_out(w, paths->pdata[i], before);
+
+	for (guint i = 0; i < paths->len; i++) {
+		const char *path = paths->pdata[i];
+		if (g_hash_table_contains(after, path) || !parent_known(w, path, after)) continue;
+		char *abs = g_build_filename(w->root, path, NULL);
+		Entry *now = entry_read(abs);
+		g_free(abs);
+		if (!g_hash_table_lookup(touched, path)) {
+			if (now == NULL || now->dir) {   /* its own event is still to come */
+				g_free(now);
+				continue;
+			}
+			take_out(w, path, before);
+			/* past the cut-off, so not seen before, but edited is what it is */
+			if (!g_hash_table_contains(before, path)) g_hash_table_replace(before, g_strdup(path), g_new0(Entry, 1));
+		}
+		if (now == NULL) continue;
+		const char *slash = strrchr(path, '/');
+		gboolean enter = now->dir && !skip_dir(slash ? slash + 1 : path);
+		g_hash_table_replace(after, g_strdup(path), now);
+		if (enter) scan_tree(w, path, after);
+	}
+	compare(before, after, changes);
+
+	GHashTableIter it;
+	gpointer k, v;
+	g_hash_table_iter_init(&it, after);
+	while (g_hash_table_iter_next(&it, &k, &v)) {
+		g_hash_table_iter_steal(&it);
+		g_hash_table_replace(w->prev, k, v);
+	}
+	g_ptr_array_unref(paths);
+	g_hash_table_unref(before);
+	g_hash_table_unref(after);
+	g_hash_table_unref(touched);
+}
+
+static void
 scan_thread(GTask *task, gpointer source, gpointer data, GCancellable *cancel)
 {
 	ScanJob *job = data;
-	job->now = scan_tree(job->w->root);
 	job->changes = g_ptr_array_new_with_free_func(change_free);
-	if (job->prev) {
-		GHashTableIter it;
-		gpointer k, v;
-		g_hash_table_iter_init(&it, job->now);
-		while (g_hash_table_iter_next(&it, &k, &v) && job->changes->len < MAX_CHANGES) {
-			const Entry *now = v;
-			const Entry *old = g_hash_table_lookup(job->prev, k);
-			gboolean created = old == NULL;
-			/* a folder's own mtime changes whenever something in it does: only its birth counts */
-			gboolean edited = old && !now->dir && (old->mtime != now->mtime || old->size != now->size);
-			if (!created && !edited) continue;
-			FhiLlmChange *c = g_new0(FhiLlmChange, 1);
-			c->path = g_strdup(k);
-			c->created = created;
-			g_ptr_array_add(job->changes, c);
-		}
-		/* things that disappeared */
-		g_hash_table_iter_init(&it, job->prev);
-		while (g_hash_table_iter_next(&it, &k, &v) && job->changes->len < MAX_CHANGES) {
-			if (g_hash_table_contains(job->now, k)) continue;
-			FhiLlmChange *c = g_new0(FhiLlmChange, 1);
-			c->path = g_strdup(k);
-			c->removed = TRUE;
-			g_ptr_array_add(job->changes, c);
-		}
-	}
+	if (job->w->fd >= 0) follow(job->w, job->changes);
+	else walk(job->w, job->changes);
 	g_task_return_boolean(task, TRUE);
 }
 
@@ -346,6 +557,7 @@ static void
 watch_unref(FhiLlmWatch *w)
 {
 	if (!g_atomic_int_dec_and_test(&w->refs)) return;
+	events_off(w);
 	if (w->prev) g_hash_table_unref(w->prev);
 	g_free(w->root);
 	g_free(w);
@@ -355,8 +567,6 @@ static void
 job_free(gpointer data)
 {
 	ScanJob *job = data;
-	if (job->prev) g_hash_table_unref(job->prev);
-	if (job->now) g_hash_table_unref(job->now);
 	if (job->changes) g_ptr_array_unref(job->changes);
 	watch_unref(job->w);
 	g_free(job);
@@ -368,16 +578,10 @@ scan_done(GObject *source, GAsyncResult *res, gpointer unused)
 	ScanJob *job = g_task_get_task_data(G_TASK(res));
 	FhiLlmWatch *w = job->w;
 	w->busy = FALSE;
-	if (!w->dead) {
-		GHashTable *old = w->prev;
-		w->prev = job->now;       /* the watch takes the snapshot over */
-		job->now = NULL;
-		if (old) g_hash_table_unref(old);
-		if (job->changes->len > 0 && w->func) {
-			GPtrArray *changes = job->changes;
-			job->changes = NULL;
-			w->func(w->root, changes, w->user_data);
-		}
+	if (!w->dead && job->changes->len > 0 && w->func) {
+		GPtrArray *changes = job->changes;
+		job->changes = NULL;
+		w->func(w->root, changes, w->user_data);
 	}
 }
 
@@ -386,6 +590,7 @@ fhi_llm_watch_new(const char *root, FhiLlmWatchFunc func, gpointer user_data)
 {
 	FhiLlmWatch *w = g_new0(FhiLlmWatch, 1);
 	w->refs = 1;
+	w->fd = -1;
 	w->root = g_strdup(root);
 	w->func = func;
 	w->user_data = user_data;
@@ -396,11 +601,14 @@ void
 fhi_llm_watch_poll(FhiLlmWatch *w)
 {
 	if (w->busy || w->dead) return;
+	gint64 now = g_get_monotonic_time();
+	struct pollfd p = { .fd = w->fd, .events = POLLIN };
+	if (w->fd >= 0 ? poll(&p, 1, 0) <= 0 : w->walked && now - w->walked < WALK_EVERY) return;   /* nothing new */
+	w->walked = now;
 	w->busy = TRUE;
 	ScanJob *job = g_new0(ScanJob, 1);
 	job->w = w;
 	g_atomic_int_inc(&w->refs);
-	job->prev = w->prev ? g_hash_table_ref(w->prev) : NULL;
 	GTask *task = g_task_new(NULL, NULL, scan_done, NULL);
 	g_task_set_task_data(task, job, job_free);
 	g_task_run_in_thread(task, scan_thread);
